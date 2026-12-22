@@ -1,0 +1,220 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional version label for dry-run archive packaging (e.g. v0.1.0-dryrun)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            bin_name: ffbach.exe
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: tar.gz
+            bin_name: ffbach
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            archive: tar.gz
+            bin_name: ffbach
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain for target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Install musl toolchain (Linux musl)
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Resolve release version label
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+            CARGO_VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+            if [[ "${VERSION}" != "v${CARGO_VER}" ]]; then
+              echo "::error::Tag ${VERSION} does not match Cargo.toml workspace version v${CARGO_VER}"
+              exit 1
+            fi
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            VERSION="${INPUT_TAG}"
+          else
+            CARGO_VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+            VERSION="v${CARGO_VER}-dev"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin ffbach
+
+      - name: Smoke-test release binary
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          BIN_NAME: ${{ matrix.bin_name }}
+        run: |
+          BIN="target/${TARGET}/release/${BIN_NAME}"
+          "${BIN}" --version
+          "${BIN}" --help >/dev/null
+          if [[ "${TARGET}" == "x86_64-unknown-linux-musl" ]]; then
+            file "${BIN}"
+          fi
+
+      - name: Package release archive (Linux)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          BIN_NAME: ${{ matrix.bin_name }}
+        run: |
+          STAGE_NAME="ffbach-${RELEASE_VERSION}-${TARGET}"
+          STAGE_DIR="dist/${STAGE_NAME}"
+          BIN="target/${TARGET}/release/${BIN_NAME}"
+          mkdir -p "${STAGE_DIR}"
+          cp "${BIN}" "${STAGE_DIR}/"
+          cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "${STAGE_DIR}/"
+
+          # Bundle shell completions.
+          if "${BIN}" completions bash >/dev/null 2>&1; then
+            mkdir -p "${STAGE_DIR}/completions"
+            "${BIN}" completions bash > "${STAGE_DIR}/completions/ffbach.bash"
+            "${BIN}" completions zsh > "${STAGE_DIR}/completions/_ffbach"
+            "${BIN}" completions fish > "${STAGE_DIR}/completions/ffbach.fish"
+            "${BIN}" completions powershell > "${STAGE_DIR}/completions/_ffbach.ps1"
+          fi
+
+          tar -C dist -czf "dist/${STAGE_NAME}.tar.gz" "${STAGE_NAME}"
+
+      - name: Package release archive (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          BIN_NAME: ${{ matrix.bin_name }}
+        run: |
+          $stageName = "ffbach-$env:RELEASE_VERSION-$env:TARGET"
+          $stageDir = Join-Path "dist" $stageName
+          $bin = Join-Path "target" (Join-Path $env:TARGET (Join-Path "release" $env:BIN_NAME))
+          New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+          Copy-Item $bin, "README.md", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE" -Destination $stageDir
+
+          # Bundle shell completions (UTF-8 without BOM and LF line endings for Unix shells).
+          $prevPref = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          try {
+            & $bin completions powershell *> $null
+            $hasCompletions = ($LASTEXITCODE -eq 0)
+          } finally {
+            $ErrorActionPreference = $prevPref
+          }
+          if ($hasCompletions) {
+            $compDir = Join-Path $stageDir "completions"
+            New-Item -ItemType Directory -Path $compDir -Force | Out-Null
+            foreach ($entry in @(
+              @{ Shell = "bash"; File = "ffbach.bash" },
+              @{ Shell = "zsh";  File = "_ffbach" },
+              @{ Shell = "fish"; File = "ffbach.fish" }
+            )) {
+              $lines = & $bin completions $entry.Shell
+              if ($LASTEXITCODE -ne 0) {
+                throw "Failed to generate $($entry.Shell) completions (exit code $LASTEXITCODE)"
+              }
+              $outPath = Join-Path $compDir $entry.File
+              $lfContent = (($lines -join "`n") + "`n")
+              Set-Content -Path $outPath -Value $lfContent -NoNewline -Encoding utf8NoBOM
+              $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $outPath))
+              if ($bytes -contains 13) {
+                throw "Unix completion $($entry.File) contains CR bytes"
+              }
+            }
+            $psLines = & $bin completions powershell
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to generate powershell completions (exit code $LASTEXITCODE)"
+            }
+            Set-Content -Path (Join-Path $compDir "_ffbach.ps1") -Value $psLines -Encoding utf8
+          }
+
+          Compress-Archive -Path $stageDir -DestinationPath "dist\$stageName.zip" -Force
+
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/ffbach-*.${{ matrix.archive }}
+          if-no-files-found: error
+
+  publish:
+    name: Checksums & GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download built archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          LC_ALL=C sha256sum ffbach-* | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload unified release bundle (with SHA256SUMS.txt)
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/ffbach-*.zip
+            dist/ffbach-*.tar.gz
+            dist/SHA256SUMS.txt

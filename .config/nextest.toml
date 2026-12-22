@@ -1,0 +1,22 @@
+# cargo-nextest configuration with per-test timeouts and process leak detection for ffbach.
+# Automatically used by `cargo xtask check` when `cargo-nextest` is installed.
+
+[profile.default]
+slow-timeout = { period = "30s", terminate-after = 2 }
+
+[[profile.default.overrides]]
+filter = 'binary(e2e) & test(/^process_lifecycle::/)'
+slow-timeout = { period = "30s", terminate-after = 2 }
+leak-timeout = "5s"
+
+[[profile.default.overrides]]
+filter = 'test(/stress_/)'
+slow-timeout = { period = "60s", terminate-after = 3 }
+
+[profile.ci]
+fail-fast = false
+slow-timeout = { period = "45s", terminate-after = 2 }
+
+[[profile.ci.overrides]]
+filter = 'test(/stress_/)'
+slow-timeout = { period = "90s", terminate-after = 3 }

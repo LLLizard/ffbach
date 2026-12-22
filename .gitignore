@@ -1,0 +1,9 @@
+/target
+/out/
+/dist/
+.ffbach.*.tmp.*
+**/*.rs.bk
+*.pdb
+.vscode/
+.idea/
+*.swp

@@ -1,0 +1,75 @@
+name: Bug report
+description: Report a crash, unexpected audio output, or CLI/TUI issue in ffbach.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please fill out the fields below and attach `ffbach doctor` and `--debug` output so we can reproduce the issue quickly.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Bug description
+      description: A clear and concise summary of what went wrong.
+      placeholder: Describe the issue...
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Exact command(s) and input audio characteristics (format, sample rate, bit depth, channels, cover art, etc.).
+      placeholder: |
+        1. Run `ffbach ...`
+        2. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs. actual behavior
+      description: What you expected to happen and what happened instead.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Windows (x86_64)
+        - Linux (x86_64 gnu)
+        - Linux (x86_64 musl)
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: ffbach version
+      description: Output of `ffbach --version` (or commit hash if built from source).
+      placeholder: ffbach 0.1.0
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor_output
+    attributes:
+      label: "`ffbach doctor` output"
+      description: Run `ffbach doctor` and paste the full output below (redact any private paths if needed).
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: debug_log
+    attributes:
+      label: Command output with `--debug`
+      description: Re-run the failing command with `--debug` and paste the emitted FFmpeg/ffprobe command lines and error output below (redact private paths if needed).
+      render: text
+    validations:
+      required: false

@@ -1,0 +1,31 @@
+[package]
+name = "ffbach-testkit"
+description = "Internal deterministic synthetic audio fixture generator for ffbach E2E tests and tuning"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "ffbach-gen-fixtures"
+path = "src/main.rs"
+
+[[bin]]
+name = "ffbach-tune"
+path = "src/bin/ffbach_tune.rs"
+
+[dependencies]
+clap.workspace = true
+ffbach-core.workspace = true
+ffbach-engine.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio-util.workspace = true
+
+[lints]
+workspace = true

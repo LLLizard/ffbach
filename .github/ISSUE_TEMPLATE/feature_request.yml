@@ -1,0 +1,44 @@
+name: Feature request
+description: Suggest a new codec option, DSP stage, audit capability, or CLI improvement.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve `ffbach`! Please describe the workflow or problem you want to solve.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What audio workflow or pain point does this feature address?
+      placeholder: I often process batches of...
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the CLI flags, DSP/audit behavior, or output format you envision.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Workarounds or alternative designs you considered.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: area
+    attributes:
+      label: Affected area(s)
+      options:
+        - label: CLI flags / UX / TUI
+        - label: Codecs / DSP / Presets
+        - label: Probing / `ffbach info` / `--deep` / Advisor
+        - label: Parallelism / Performance / I/O safety
+        - label: Packaging / Documentation

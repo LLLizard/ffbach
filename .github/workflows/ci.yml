@@ -1,0 +1,117 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "README.md"
+      - "ARCHITECTURE.md"
+      - "BENCHMARKS.md"
+      - "CHANGELOG.md"
+      - "CONTRIBUTING.md"
+      - "SECURITY.md"
+      - "assets/**"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  check:
+    name: Test & Build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            os: ubuntu-latest
+          - name: Windows
+            os: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install FFmpeg (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          ffmpeg -version | tee /tmp/ffmpeg-version.txt
+          grep -q -- '--enable-libsoxr' /tmp/ffmpeg-version.txt
+          ffprobe -version
+
+      - name: Install FFmpeg (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $hasSoxr = $false
+          if (Get-Command ffmpeg -ErrorAction SilentlyContinue) {
+            $existingVer = (& ffmpeg -version 2>&1) -join "`n"
+            $hasSoxr = $existingVer -like '*--enable-libsoxr*'
+          }
+          if (-not $hasSoxr) {
+            choco install ffmpeg-full --no-progress -y
+          }
+          $chocoBin = Join-Path $env:ChocolateyInstall 'bin'
+          if ((Test-Path $chocoBin) -and ($env:PATH -notlike "*$chocoBin*")) {
+            "$chocoBin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            $env:PATH = "$chocoBin;$env:PATH"
+          }
+          $ver = (& ffmpeg -version 2>&1) -join "`n"
+          Write-Host $ver
+          if ($ver -notlike '*--enable-libsoxr*') {
+            throw "Installed FFmpeg build is missing --enable-libsoxr"
+          }
+          ffprobe -version
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Run full verification suite (xtask)
+        run: cargo xtask check --ci
+
+      - name: Build release binaries
+        run: cargo build --workspace --release
+
+  security:
+    name: Security & License Audit
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Check licenses, bans, sources, and advisories (cargo-deny)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+
+      - name: Audit dependencies against RustSec (cargo-audit)
+        run: cargo audit

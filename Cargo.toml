@@ -1,0 +1,55 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ffbach-core",
+    "crates/ffbach-engine",
+    "crates/ffbach-cli",
+    "crates/ffbach-testkit",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/LLLizard/ffbach"
+readme = "README.md"
+keywords = ["audio", "ffmpeg", "batch", "dsp", "cli"]
+categories = ["multimedia::audio", "command-line-utilities"]
+
+[workspace.dependencies]
+assert_cmd = "2.0"
+async-trait = "0.1"
+clap = { version = "4.5", features = ["derive"] }
+clap_complete = "4.5"
+console = "0.16"
+dirs = "6.0"
+ffbach-core = { version = "0.1.0", path = "crates/ffbach-core" }
+ffbach-engine = { version = "0.1.0", path = "crates/ffbach-engine" }
+ffbach-testkit = { path = "crates/ffbach-testkit" }
+glob = "0.3"
+indicatif = "0.18"
+libc = "0.2"
+lofty = "0.22"
+owo-colors = "4.2"
+proptest = "1.6"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.19"
+thiserror = "2.0"
+tokio = { version = "1.44", features = ["io-util", "macros", "process", "rt", "signal", "sync", "time"] }
+tokio-util = "0.7"
+toml = "0.8"
+walkdir = "2.5"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+# Keep unwinding enabled so TempFileGuard and ChildTreeGuard Drop impls always run on panic.
+panic = "unwind"
