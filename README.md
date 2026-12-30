@@ -9,6 +9,8 @@
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-blue)
 ![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-green)
 
+> *Originally a typo for `ffbatch` that turned into a feature: batch audio processing over FFmpeg with the contrapuntal discipline of J. S. Bach — parallel streams, mathematically clean DSP, and every voice landing on time.*
+
 > [!NOTE]
 > `ffbach` is under active development for the next release.
 
@@ -19,8 +21,6 @@ ffbach ./recordings -p voice -R -o ./out
 ```
 
 Swap `-p voice` for `-p asr` (16 kHz mono FLAC for Whisper/ASR) or `-p archive` (Smart Auto Bit Depth FLAC).
-
-> *Originally a typo for `ffbatch` that turned into a feature: batch audio processing over FFmpeg with the contrapuntal discipline of J. S. Bach — parallel streams, mathematically clean DSP, and every voice landing on time.*
 
 ## Contents
 
