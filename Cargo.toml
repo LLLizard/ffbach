@@ -9,9 +9,9 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/LLLizard/ffbach"
 readme = "README.md"
@@ -25,8 +25,8 @@ clap = { version = "4.5", features = ["derive"] }
 clap_complete = "4.5"
 console = "0.16"
 dirs = "6.0"
-ffbach-core = { version = "0.1.0", path = "crates/ffbach-core" }
-ffbach-engine = { version = "0.1.0", path = "crates/ffbach-engine" }
+ffbach-core = { version = "0.1.1", path = "crates/ffbach-core" }
+ffbach-engine = { version = "0.1.1", path = "crates/ffbach-engine" }
 ffbach-testkit = { path = "crates/ffbach-testkit" }
 glob = "0.3"
 indicatif = "0.18"
@@ -46,6 +46,9 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+[profile.dev.package."*"]
+debug = false
 
 [profile.release]
 lto = "thin"

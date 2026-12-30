@@ -7,8 +7,9 @@ use std::fmt::Write;
 use std::path::Path;
 
 use ffbach_core::{
-    AudioProbe, AuditFileEntry, AuditReport, CoverArtInfo, IoEndpoint, LoudnessSpread, ProbeSource,
-    Recommendation, RecommendationSeverity, SampleFormat, SignalMetrics,
+    AdvisorThresholds, AudioProbe, AuditFileEntry, AuditReport, CoverArtInfo, IoEndpoint,
+    LoudnessSpread, ProbeSource, Recommendation, RecommendationSeverity, SampleFormat, SignalAlert,
+    SignalMetrics,
 };
 use ffbach_engine::{InfoAnomalies, InfoFileEntry, InfoReport, ModalProfile, ModalSignature};
 use owo_colors::OwoColorize;
@@ -335,7 +336,7 @@ fn filtered_info_entries(report: &InfoReport, filter: InfoFilter) -> Vec<&InfoFi
 }
 
 fn is_audit_entry_anomalous(entry: &AuditFileEntry) -> bool {
-    entry.is_anomaly || format_signal_flags(&entry.signal) != "-"
+    entry.has_alerts(AdvisorThresholds::default())
 }
 
 fn filtered_audit_entries(report: &AuditReport, filter: InfoFilter) -> Vec<&AuditFileEntry> {
@@ -833,39 +834,15 @@ fn format_channel_sim(signal: &SignalMetrics) -> String {
 }
 
 fn format_signal_flags(signal: &SignalMetrics) -> String {
-    let mut flags = Vec::new();
-    if signal.is_silent {
-        flags.push("silent");
-    }
-    if signal.is_clipping {
-        flags.push("clip");
-    }
-    if signal
-        .true_peak_dbtp
-        .is_some_and(|tp| !signal.is_silent && tp > -1.0)
-    {
-        flags.push("hot-tp");
-    }
-    if signal
-        .dc_offset
-        .is_some_and(|dc| !signal.is_silent && dc.abs() >= 0.005)
-    {
-        flags.push("dc");
-    }
-    if !signal.is_silent
-        && (signal.silence.leading_secs >= 1.0
-            || signal.silence.trailing_secs >= 1.0
-            || signal.silence.silence_ratio >= 0.25)
-    {
-        flags.push("silence");
-    }
-    if signal.is_dual_mono == Some(true) {
-        flags.push("dual-mono");
-    }
-    if flags.is_empty() {
+    let alerts = signal.alert_flags(AdvisorThresholds::default());
+    if alerts.is_empty() {
         "-".to_string()
     } else {
-        flags.join(",")
+        alerts
+            .into_iter()
+            .map(SignalAlert::as_str)
+            .collect::<Vec<_>>()
+            .join(",")
     }
 }
 
@@ -2014,5 +1991,77 @@ mod tests {
         );
         assert!(!clean_md.contains("Combined suggested ACTION flags"));
         assert!(!clean_md.contains("| Status | File |"));
+    }
+
+    #[test]
+    fn audit_render_uses_core_signal_alerts_for_all_silent_ratio() {
+        let p = sample_probe(
+            "wav",
+            "pcm_s16le",
+            Some(SampleFormat::Int(16)),
+            2,
+            48_000,
+            Some(10.0),
+            1_000_000,
+        );
+        let report = Advisor::new().build_report(
+            vec![AuditInput {
+                endpoint: IoEndpoint::local_path("ws/all_silent_ratio.wav"),
+                probe: p,
+                signal: SignalMetrics {
+                    lufs: Some(-50.0),
+                    lra_lu: Some(1.0),
+                    true_peak_dbtp: Some(-24.0),
+                    sample_peak_db: Some(-25.0),
+                    rms_db: Some(-52.0),
+                    dc_offset: Some(0.0),
+                    flat_factor: Some(0.0),
+                    peak_count: Some(1),
+                    clipped_samples_est: 0,
+                    is_clipping: false,
+                    is_silent: false,
+                    silence: SilenceStats {
+                        leading_secs: 9.95,
+                        trailing_secs: 0.0,
+                        total_secs: 9.95,
+                        silence_ratio: 0.995,
+                        long_silence_count: 1,
+                        intervals: vec![],
+                    },
+                    channel_similarity: Some(0.1),
+                    is_dual_mono: Some(false),
+                },
+            }],
+            vec![],
+            0.1,
+            false,
+        );
+        let cwd = Path::new("ws");
+
+        let table = render_audit_table(&report, InfoFilter::AnomaliesOnly, Some(cwd), false);
+        let row = table
+            .lines()
+            .find(|line| line.contains("all_silent_ratio.wav"))
+            .expect("all_silent_ratio row must appear under --anomalies-only");
+        assert!(row.starts_with('!'), "expected '!' alert marker: {row}");
+        assert!(row.contains("silent"), "expected 'silent' flag: {row}");
+        assert!(
+            !row.contains("silence"),
+            "must NOT classify >= all_silent_ratio as trimmable 'silence': {row}"
+        );
+
+        let md = render_audit_markdown(&report, InfoFilter::AnomaliesOnly, Some(cwd));
+        let md_row = md
+            .lines()
+            .find(|line| line.contains("all_silent_ratio.wav"))
+            .expect("markdown row present");
+        assert!(
+            md_row.contains("**silent**"),
+            "expected **silent**: {md_row}"
+        );
+        assert!(
+            !md_row.contains("silence"),
+            "must NOT emit 'silence' in markdown: {md_row}"
+        );
     }
 }

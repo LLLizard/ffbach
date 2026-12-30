@@ -22,7 +22,7 @@ ffbach/
 ├── .cargo/config.toml         # Registers the `cargo xtask` alias
 ├── .config/nextest.toml       # Per-test timeouts and leak detection for cargo-nextest
 ├── .github/workflows/         # Cross-platform CI (Linux/Windows) and binary Release pipelines
-├── Cargo.toml                 # Workspace root (Edition 2024, MSRV 1.88, MIT OR Apache-2.0)
+├── Cargo.toml                 # Workspace root (Edition 2024, MSRV 1.89, MIT OR Apache-2.0)
 ├── deny.toml                  # cargo-deny license, advisory, ban, and source policy
 ├── crates/
 │   ├── ffbach-core/           # Pure domain contracts, header parsers, DSP planner, presets, Advisor
@@ -53,7 +53,7 @@ ffbach/
 
 ## Build & Test Guide
 
-`ffbach` targets **Windows** and **Linux** (Rust `1.88+`, Edition 2024). Full E2E tests require `ffmpeg` and `ffprobe` in `PATH` (with `--enable-libsoxr`).
+`ffbach` targets **Windows** and **Linux** (Rust `1.89+`, Edition 2024). Full E2E tests require `ffmpeg` and `ffprobe` in `PATH` (with `--enable-libsoxr`).
 
 ```bash
 # Fast offline verification (fmt, clippy -D warnings, pure unit + proptest; no FFmpeg required)
@@ -72,4 +72,4 @@ cargo xtask security
 cargo xtask clean-fixtures
 ```
 
-Unit tests in `crates/*/src/*.rs` are kept strictly pure and offline; FFmpeg and subprocess E2E tests live in the consolidated test binaries (`crates/ffbach-engine/tests/e2e/`, `crates/ffbach-cli/tests/cli_e2e.rs`, and `crates/ffbach-testkit/tests/e2e/`).
+Unit tests in `crates/*/src/*.rs` are kept strictly pure and offline; FFmpeg and subprocess E2E tests live in the consolidated test binaries (`crates/ffbach-engine/tests/e2e/`, `crates/ffbach-cli/tests/cli_e2e/`, and `crates/ffbach-testkit/tests/e2e/`).

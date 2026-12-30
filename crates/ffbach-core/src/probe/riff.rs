@@ -239,7 +239,7 @@ fn parse_fmt_chunk(buf: &[u8]) -> Result<FmtChunk, ProbeParseError> {
         });
     }
 
-    let (is_float, effective_bits, channel_mask) = match format_tag {
+    let (is_float, valid_bits, channel_mask) = match format_tag {
         WAVE_FORMAT_PCM => (false, bits_per_sample, None),
         WAVE_FORMAT_IEEE_FLOAT => (true, bits_per_sample, None),
         WAVE_FORMAT_EXTENSIBLE => {
@@ -268,7 +268,15 @@ fn parse_fmt_chunk(buf: &[u8]) -> Result<FmtChunk, ProbeParseError> {
                 });
             };
 
-            let effective = if valid_bits > 0 && valid_bits <= bits_per_sample {
+            if valid_bits > bits_per_sample {
+                return Err(ProbeParseError::InvalidHeader {
+                    reason: format!(
+                        "WAVE_FORMAT_EXTENSIBLE wValidBitsPerSample ({valid_bits}) exceeds container wBitsPerSample ({bits_per_sample})"
+                    ),
+                });
+            }
+
+            let effective = if valid_bits > 0 {
                 valid_bits
             } else {
                 bits_per_sample
@@ -282,20 +290,45 @@ fn parse_fmt_chunk(buf: &[u8]) -> Result<FmtChunk, ProbeParseError> {
         }
     };
 
-    let (codec, sample_format) = match (is_float, effective_bits) {
-        (true, 32) => ("pcm_f32le", SampleFormat::Float(32)),
-        (true, 64) => ("pcm_f64le", SampleFormat::Float(64)),
-        (false, 8) => ("pcm_u8", SampleFormat::Int(8)),
-        (false, 16) => ("pcm_s16le", SampleFormat::Int(16)),
-        (false, 24) => ("pcm_s24le", SampleFormat::Int(24)),
-        (false, 32) => ("pcm_s32le", SampleFormat::Int(32)),
+    // Container wire codec is determined by `wBitsPerSample` (the on-disk sample slot width),
+    // while `sample_format` reflects effective valid precision (`wValidBitsPerSample` for
+    // extensible PCM such as 24-in-32). Separating them keeps native probing aligned with
+    // `ffprobe` and prevents false WAV Stream Copy when container packing differs from target
+    // bit depth.
+    let codec = match (is_float, bits_per_sample) {
+        (true, 32) => "pcm_f32le",
+        (true, 64) => "pcm_f64le",
+        (false, 8) => "pcm_u8",
+        (false, 16) => "pcm_s16le",
+        (false, 24) => "pcm_s24le",
+        (false, 32) => "pcm_s32le",
         _ => {
             return Err(ProbeParseError::UnsupportedFormat {
                 reason: format!(
-                    "unsupported WAV sample format (float={is_float}, bits={effective_bits})"
+                    "unsupported WAV container sample width (float={is_float}, bits={bits_per_sample})"
                 ),
             });
         }
+    };
+
+    let sample_format = if is_float {
+        if valid_bits != bits_per_sample {
+            return Err(ProbeParseError::UnsupportedFormat {
+                reason: format!(
+                    "unsupported IEEE float WAV valid bit depth ({valid_bits} in {bits_per_sample}-bit container)"
+                ),
+            });
+        }
+        match valid_bits {
+            32 => SampleFormat::Float(32),
+            64 => SampleFormat::Float(64),
+            _ => unreachable!("float container width validated above"),
+        }
+    } else {
+        let bits_u8 = u8::try_from(valid_bits).map_err(|_| ProbeParseError::UnsupportedFormat {
+            reason: format!("unsupported WAV valid bit depth: {valid_bits}"),
+        })?;
+        SampleFormat::Int(bits_u8)
     };
 
     let channel_layout = channel_mask
@@ -326,6 +359,8 @@ pub(crate) fn channel_layout_from_wav_mask(mask: u32) -> Option<&'static str> {
         0x0607 => Some("5.0(side)"),
         0x003F => Some("5.1"),
         0x060F => Some("5.1(side)"),
+        0x070F => Some("6.1"),
+        0x013F => Some("6.1(back)"),
         0x063F => Some("7.1"),
         _ => None,
     }
@@ -495,5 +530,67 @@ mod tests {
         );
         let err = parse_riff_wav(&mut Cursor::new(&wav_adpcm), wav_adpcm.len() as u64).unwrap_err();
         assert!(matches!(err, ProbeParseError::UnsupportedFormat { .. }));
+    }
+
+    #[test]
+    fn riff_extensible_24_in_32_separates_container_codec_and_sample_format() {
+        // 1. 24-in-32 WAVE_FORMAT_EXTENSIBLE PCM -> container codec pcm_s32le, valid Int(24)
+        let data_32 = vec![0u8; 48_000 * 2 * 4];
+        let wav_24_in_32 = build_wav_bytes(
+            b"RIFF",
+            None,
+            &fmt_extensible(2, 48_000, 32, 24, 0x0003, &SUBTYPE_PCM),
+            data_32.len() as u32,
+            &data_32,
+        );
+        let info =
+            parse_riff_wav(&mut Cursor::new(&wav_24_in_32), wav_24_in_32.len() as u64).unwrap();
+        assert_eq!(info.codec, "pcm_s32le");
+        assert_eq!(info.sample_format, SampleFormat::Int(24));
+        assert_eq!(info.channels, 2);
+        assert_eq!(info.channel_layout.as_deref(), Some("stereo"));
+        assert!((info.duration_secs.unwrap() - 1.0).abs() < 1e-6);
+
+        // 2. 20-in-24 WAVE_FORMAT_EXTENSIBLE PCM -> container codec pcm_s24le, valid Int(20)
+        let wav_20_in_24 = build_wav_bytes(
+            b"RIFF",
+            None,
+            &fmt_extensible(2, 48_000, 24, 20, 0x0003, &SUBTYPE_PCM),
+            24,
+            &[0u8; 24],
+        );
+        let info20 =
+            parse_riff_wav(&mut Cursor::new(&wav_20_in_24), wav_20_in_24.len() as u64).unwrap();
+        assert_eq!(info20.codec, "pcm_s24le");
+        assert_eq!(info20.sample_format, SampleFormat::Int(20));
+
+        // 3. 16-in-24 WAVE_FORMAT_EXTENSIBLE PCM -> container codec pcm_s24le, valid Int(16)
+        let wav_16_in_24 = build_wav_bytes(
+            b"RIFF",
+            None,
+            &fmt_extensible(2, 44_100, 24, 16, 0x0003, &SUBTYPE_PCM),
+            24,
+            &[0u8; 24],
+        );
+        let info16 =
+            parse_riff_wav(&mut Cursor::new(&wav_16_in_24), wav_16_in_24.len() as u64).unwrap();
+        assert_eq!(info16.codec, "pcm_s24le");
+        assert_eq!(info16.sample_format, SampleFormat::Int(16));
+
+        // 4. Invalid wValidBitsPerSample > wBitsPerSample returns InvalidHeader
+        let wav_invalid = build_wav_bytes(
+            b"RIFF",
+            None,
+            &fmt_extensible(2, 48_000, 24, 32, 0x0003, &SUBTYPE_PCM),
+            24,
+            &[0u8; 24],
+        );
+        let err =
+            parse_riff_wav(&mut Cursor::new(&wav_invalid), wav_invalid.len() as u64).unwrap_err();
+        assert!(matches!(err, ProbeParseError::InvalidHeader { .. }));
+
+        // 5. 6.1 and 6.1(back) channel masks
+        assert_eq!(channel_layout_from_wav_mask(0x070F), Some("6.1"));
+        assert_eq!(channel_layout_from_wav_mask(0x013F), Some("6.1(back)"));
     }
 }

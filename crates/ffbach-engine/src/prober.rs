@@ -12,13 +12,12 @@ use async_trait::async_trait;
 use ffbach_core::{
     AudioProbe, IoEndpoint, ProbeParseError, parse_ffprobe_json, probe_native, scan_mp4_faststart,
 };
-use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::capabilities::default_ffprobe_binary;
 use crate::engine::safe_ffmpeg_file_arg;
-use crate::lifecycle::{ChildTreeGuard, ProcessSupervisor};
+use crate::lifecycle::{ChildTreeGuard, ProcessSupervisor, drain_pipe_capped};
 use crate::{AudioProber, ProbeError};
 
 /// Default timeout for fallback `ffprobe` subprocesses before terminating hung probes.
@@ -133,10 +132,12 @@ impl LocalAudioProber {
             message: format!("failed to spawn {ffprobe_path:?}: {err}"),
         })?;
 
-        let mut child_tree_guard = self.supervisor.as_ref().and_then(|sup| {
-            sup.supervise_child(&child)
-                .unwrap_or_else(|_| ChildTreeGuard::fallback_for_child(&child))
-        });
+        let mut child_tree_guard = match self.supervisor.as_ref() {
+            Some(sup) => sup
+                .supervise_child(&child)
+                .unwrap_or_else(|_| ChildTreeGuard::fallback_for_child(&child)),
+            None => ChildTreeGuard::fallback_for_child(&child),
+        };
 
         pid_guard = self
             .supervisor
@@ -251,29 +252,6 @@ impl LocalAudioProber {
 
         Ok(probe)
     }
-}
-
-async fn drain_pipe_capped<R: AsyncRead + Unpin>(
-    pipe: &mut Option<R>,
-    max_bytes: usize,
-) -> Vec<u8> {
-    let Some(reader) = pipe.as_mut() else {
-        return Vec::new();
-    };
-    let mut captured = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        match reader.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                let remaining = max_bytes.saturating_sub(captured.len());
-                if remaining > 0 {
-                    captured.extend_from_slice(&chunk[..n.min(remaining)]);
-                }
-            }
-        }
-    }
-    captured
 }
 
 impl Default for LocalAudioProber {

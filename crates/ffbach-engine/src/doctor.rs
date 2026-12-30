@@ -16,9 +16,10 @@ use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
 use crate::capabilities::{
-    CapabilityError, FFMPEG_PATH_ENV, FFPROBE_PATH_ENV, FfmpegCapabilities, FfmpegCapabilityCache,
-    default_cache_path, default_ffmpeg_binary, default_ffprobe_binary, non_empty_env_var,
-    parse_ffprobe_version_output, resolve_executable_path, run_ffmpeg_query,
+    CapabilityError, DEFAULT_CAPABILITY_QUERY_TIMEOUT, FFMPEG_PATH_ENV, FFPROBE_PATH_ENV,
+    FfmpegCapabilities, FfmpegCapabilityCache, default_cache_path, default_ffmpeg_binary,
+    default_ffprobe_binary, non_empty_env_var, parse_ffprobe_version_output,
+    resolve_executable_path, run_ffmpeg_query,
 };
 use crate::dispatcher::detect_logical_cores;
 use crate::presets::{
@@ -230,6 +231,21 @@ impl DoctorReport {
             }
             if !caps.libmp3lame {
                 out.push("libmp3lame encoder is unavailable; 'mp3' format will fail".to_string());
+            }
+            if !caps.flac {
+                out.push(
+                    "flac encoder is unavailable; 'flac' format and 'asr'/'archive' presets will fail"
+                        .to_string(),
+                );
+            }
+            if !caps.alac {
+                out.push("alac encoder is unavailable; 'alac' format will fail".to_string());
+            }
+            if !caps.aac && !caps.libfdk_aac {
+                out.push(
+                    "aac encoder is unavailable (and libfdk_aac is unavailable); 'aac'/'m4a' format and 'portable' preset will fail"
+                        .to_string(),
+                );
             }
             if !caps.loudnorm {
                 out.push(
@@ -455,11 +471,14 @@ async fn probe_ffprobe_binary(
         });
     };
 
-    let query = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Err(DoctorError::Cancelled),
-        res = run_ffmpeg_query(&abs_path, &["-hide_banner", "-version"]) => res,
-    };
+    let query = run_ffmpeg_query(
+        &abs_path,
+        &["-hide_banner", "-version"],
+        DEFAULT_CAPABILITY_QUERY_TIMEOUT,
+        None,
+        cancel,
+    )
+    .await;
 
     match query {
         Ok(stdout) => {
@@ -476,6 +495,7 @@ async fn probe_ffprobe_binary(
                 },
             })
         }
+        Err(CapabilityError::Cancelled) => Err(DoctorError::Cancelled),
         Err(err) => Ok(BinaryCheck {
             name: "ffprobe".to_string(),
             status: BinaryStatus::Error {
@@ -642,5 +662,91 @@ mod tests {
         assert_eq!(legacy.os, env::consts::OS);
         assert_eq!(legacy.arch, env::consts::ARCH);
         assert!(legacy.env_overrides.is_empty());
+    }
+
+    #[test]
+    fn doctor_warnings_cover_missing_flac_alac_and_aac() {
+        let base_report = |caps: FfmpegCapabilities| DoctorReport {
+            version: default_doctor_version(),
+            os: default_doctor_os(),
+            arch: default_doctor_arch(),
+            env_overrides: Vec::new(),
+            ffmpeg: BinaryCheck {
+                name: "ffmpeg".to_string(),
+                status: BinaryStatus::Available {
+                    path: PathBuf::from("/usr/bin/ffmpeg"),
+                    version: "7.1".to_string(),
+                },
+            },
+            ffprobe: BinaryCheck {
+                name: "ffprobe".to_string(),
+                status: BinaryStatus::Available {
+                    path: PathBuf::from("/usr/bin/ffprobe"),
+                    version: "7.1".to_string(),
+                },
+            },
+            capability_cache: CacheCheck {
+                path: PathBuf::from("/cache/caps.json"),
+                status: CacheStatus::Hit,
+            },
+            capabilities: Some(caps),
+            logical_cores: 8,
+            presets: PresetsCheck {
+                path: PathBuf::from("/cfg/presets.toml"),
+                status: PresetsStatus::NotFound { builtin_count: 4 },
+            },
+            write_permissions: Vec::new(),
+        };
+
+        // Missing flac, alac, and native aac (without libfdk_aac) must emit all three warnings.
+        let missing_builtins = base_report(FfmpegCapabilities {
+            version: "7.1".to_string(),
+            libfdk_aac: false,
+            libopus: true,
+            libmp3lame: true,
+            flac: false,
+            alac: false,
+            aac: false,
+            libsoxr: true,
+            loudnorm: true,
+        });
+        let warnings = missing_builtins.warnings();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("flac encoder is unavailable")),
+            "expected missing flac warning, got: {warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("alac encoder is unavailable")),
+            "expected missing alac warning, got: {warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("aac encoder is unavailable")),
+            "expected missing aac warning, got: {warnings:?}"
+        );
+        assert_eq!(warnings.len(), 3);
+
+        // Missing native aac with libfdk_aac present still encodes m4a/aac/portable -> no aac warning.
+        let fdk_only = base_report(FfmpegCapabilities {
+            version: "7.1".to_string(),
+            libfdk_aac: true,
+            libopus: true,
+            libmp3lame: true,
+            flac: true,
+            alac: true,
+            aac: false,
+            libsoxr: true,
+            loudnorm: true,
+        });
+        assert!(
+            fdk_only.warnings().is_empty(),
+            "expected no warnings when libfdk_aac satisfies AAC, got: {:?}",
+            fdk_only.warnings()
+        );
     }
 }

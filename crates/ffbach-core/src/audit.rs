@@ -8,6 +8,7 @@
 //! auto-applies filters.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -299,6 +300,115 @@ pub struct SignalMetrics {
     /// `true` when a non-silent stereo file has effectively identical L and R channels.
     #[serde(default)]
     pub is_dual_mono: Option<bool>,
+}
+
+/// Per-file signal health alert flags derived from [`SignalMetrics`] and [`AdvisorThresholds`].
+///
+/// Shares the exact same deterministic predicates used by [`Advisor::evaluate`], ensuring
+/// UI/report badges and advisory recommendations never drift apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum SignalAlert {
+    /// Signal is digitally silent (`is_silent == true` or `silence_ratio >= all_silent_ratio`).
+    Silent,
+    /// Digital clipping or `> 0 dBFS` float overs were detected.
+    Clipping,
+    /// True Peak exceeds [`AdvisorThresholds::true_peak_ceiling_dbtp`].
+    HotTruePeak,
+    /// Absolute DC offset meets or exceeds [`AdvisorThresholds::dc_offset_abs`].
+    DcOffset,
+    /// Non-silent file exceeds edge or total silence thresholds.
+    ExcessiveSilence,
+    /// Stereo channels are effectively identical dual-mono.
+    DualMono,
+}
+
+impl SignalAlert {
+    /// Returns the canonical short label for terminal/Markdown alert columns.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Silent => "silent",
+            Self::Clipping => "clip",
+            Self::HotTruePeak => "hot-tp",
+            Self::DcOffset => "dc",
+            Self::ExcessiveSilence => "silence",
+            Self::DualMono => "dual-mono",
+        }
+    }
+}
+
+impl fmt::Display for SignalAlert {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl SignalMetrics {
+    /// Returns `true` when the signal is digitally silent (`is_silent`) or its silence ratio meets
+    /// or exceeds [`AdvisorThresholds::all_silent_ratio`].
+    pub fn is_effectively_silent(&self, thresholds: AdvisorThresholds) -> bool {
+        self.is_silent || self.silence.silence_ratio >= thresholds.all_silent_ratio
+    }
+
+    /// Returns `true` when a non-silent file exceeds [`AdvisorThresholds::true_peak_ceiling_dbtp`].
+    pub fn has_hot_true_peak(&self, thresholds: AdvisorThresholds) -> bool {
+        !self.is_silent
+            && self
+                .true_peak_dbtp
+                .is_some_and(|tp| tp > thresholds.true_peak_ceiling_dbtp)
+    }
+
+    /// Returns `true` when a non-silent file meets or exceeds [`AdvisorThresholds::dc_offset_abs`].
+    pub fn has_dc_offset(&self, thresholds: AdvisorThresholds) -> bool {
+        !self.is_silent
+            && self
+                .dc_offset
+                .is_some_and(|dc| dc.abs() >= thresholds.dc_offset_abs)
+    }
+
+    /// Returns `true` when a non-effectively-silent file exceeds edge or total silence thresholds.
+    pub fn has_excessive_silence(&self, thresholds: AdvisorThresholds) -> bool {
+        if self.is_effectively_silent(thresholds) {
+            return false;
+        }
+        self.silence.leading_secs >= thresholds.edge_silence_secs
+            || self.silence.trailing_secs >= thresholds.edge_silence_secs
+            || self.silence.silence_ratio >= thresholds.silence_ratio
+    }
+
+    /// Classifies all active [`SignalAlert`] flags for this file in canonical display order.
+    pub fn alert_flags(&self, thresholds: AdvisorThresholds) -> Vec<SignalAlert> {
+        let mut flags = Vec::with_capacity(6);
+        if self.is_effectively_silent(thresholds) {
+            flags.push(SignalAlert::Silent);
+        }
+        if self.is_clipping {
+            flags.push(SignalAlert::Clipping);
+        }
+        if self.has_hot_true_peak(thresholds) {
+            flags.push(SignalAlert::HotTruePeak);
+        }
+        if self.has_dc_offset(thresholds) {
+            flags.push(SignalAlert::DcOffset);
+        }
+        if self.has_excessive_silence(thresholds) {
+            flags.push(SignalAlert::ExcessiveSilence);
+        }
+        if self.is_dual_mono == Some(true) {
+            flags.push(SignalAlert::DualMono);
+        }
+        flags
+    }
+
+    /// Returns `true` when at least one [`SignalAlert`] triggers under `thresholds`.
+    pub fn has_alerts(&self, thresholds: AdvisorThresholds) -> bool {
+        self.is_effectively_silent(thresholds)
+            || self.is_clipping
+            || self.has_hot_true_peak(thresholds)
+            || self.has_dc_offset(thresholds)
+            || self.has_excessive_silence(thresholds)
+            || self.is_dual_mono == Some(true)
+    }
 }
 
 /// Pure parsing errors returned by [`parse_deep_audit_stderr`].
@@ -735,6 +845,14 @@ pub struct AuditFileEntry {
     pub signal: SignalMetrics,
 }
 
+impl AuditFileEntry {
+    /// Returns `true` when this file deviates from the batch modal profile or triggers any
+    /// per-file [`SignalAlert`] under `thresholds`.
+    pub fn has_alerts(&self, thresholds: AdvisorThresholds) -> bool {
+        self.is_anomaly || self.signal.has_alerts(thresholds)
+    }
+}
+
 /// Failure entry for a file that failed probing or deep signal measurement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditErrorEntry {
@@ -996,8 +1114,10 @@ impl Advisor {
         let hot_tp_files: Vec<(&AuditFileEntry, f64)> = files
             .iter()
             .filter_map(|f| {
-                let tp = f.signal.true_peak_dbtp?;
-                (!f.signal.is_silent && tp > t.true_peak_ceiling_dbtp).then_some((f, tp))
+                f.signal
+                    .has_hot_true_peak(t)
+                    .then(|| f.signal.true_peak_dbtp.map(|tp| (f, tp)))
+                    .flatten()
             })
             .collect();
         if !hot_tp_files.is_empty() {
@@ -1081,8 +1201,10 @@ impl Advisor {
         let dc_files: Vec<(&AuditFileEntry, f64)> = files
             .iter()
             .filter_map(|f| {
-                let dc = f.signal.dc_offset?;
-                (!f.signal.is_silent && dc.abs() >= t.dc_offset_abs).then_some((f, dc))
+                f.signal
+                    .has_dc_offset(t)
+                    .then(|| f.signal.dc_offset.map(|dc| (f, dc)))
+                    .flatten()
             })
             .collect();
         if !dc_files.is_empty() {
@@ -1116,7 +1238,7 @@ impl Advisor {
         // 5. All-silent files -> Warning (never suggest destructive trimming on silent files)
         let silent_files: Vec<&AuditFileEntry> = files
             .iter()
-            .filter(|f| f.signal.is_silent || f.signal.silence.silence_ratio >= t.all_silent_ratio)
+            .filter(|f| f.signal.is_effectively_silent(t))
             .collect();
         if !silent_files.is_empty() {
             recs.push(Recommendation {
@@ -1144,14 +1266,7 @@ impl Advisor {
         // 6. Excessive leading/trailing/total silence on non-silent files -> --trim-silence
         let trim_files: Vec<&AuditFileEntry> = files
             .iter()
-            .filter(|f| {
-                if f.signal.is_silent || f.signal.silence.silence_ratio >= t.all_silent_ratio {
-                    return false;
-                }
-                f.signal.silence.leading_secs >= t.edge_silence_secs
-                    || f.signal.silence.trailing_secs >= t.edge_silence_secs
-                    || f.signal.silence.silence_ratio >= t.silence_ratio
-            })
+            .filter(|f| f.signal.has_excessive_silence(t))
             .collect();
         if !trim_files.is_empty() {
             let max_ratio_pct = trim_files
@@ -1466,6 +1581,7 @@ mod tests {
         assert_owned_and_serde::<DeepAuditFiltergraph>();
         assert_owned_and_serde::<SilenceInterval>();
         assert_owned_and_serde::<SilenceStats>();
+        assert_owned_and_serde::<SignalAlert>();
         assert_owned_and_serde::<SignalMetrics>();
         assert_owned_and_serde::<AuditParseError>();
         assert_owned_and_serde::<RecommendationScope>();
@@ -2168,5 +2284,115 @@ mod tests {
         // Info/Warning-only lists yield an empty combined ACTION list.
         let non_action = vec![recs[2].clone(), recs[6].clone()];
         assert!(combined_action_flags(&non_action).is_empty());
+    }
+
+    #[test]
+    fn signal_alert_classification_aligns_with_advisor_and_all_silent_ratio() {
+        let t = AdvisorThresholds::default();
+
+        // 1. Clean signal -> zero alerts.
+        let clean = SignalMetrics {
+            lufs: Some(-16.0),
+            true_peak_dbtp: Some(-2.0),
+            dc_offset: Some(0.001),
+            is_clipping: false,
+            is_silent: false,
+            silence: SilenceStats {
+                leading_secs: 0.2,
+                trailing_secs: 0.3,
+                silence_ratio: 0.05,
+                ..SilenceStats::default()
+            },
+            is_dual_mono: Some(false),
+            ..SignalMetrics::default()
+        };
+        assert!(clean.alert_flags(t).is_empty());
+        assert!(!clean.has_alerts(t));
+
+        // 2. Non-`-inf` file with silence_ratio >= all_silent_ratio (0.99) -> Silent, NOT ExcessiveSilence,
+        //    matching Advisor::evaluate Rule 5 vs Rule 6.
+        let nearly_silent = SignalMetrics {
+            lufs: Some(-48.0),
+            true_peak_dbtp: Some(-20.0),
+            dc_offset: Some(0.0),
+            is_clipping: false,
+            is_silent: false,
+            silence: SilenceStats {
+                leading_secs: 9.95,
+                trailing_secs: 0.0,
+                total_secs: 9.95,
+                silence_ratio: 0.995,
+                ..SilenceStats::default()
+            },
+            is_dual_mono: Some(false),
+            ..SignalMetrics::default()
+        };
+        assert!(nearly_silent.is_effectively_silent(t));
+        assert!(!nearly_silent.has_excessive_silence(t));
+        assert_eq!(nearly_silent.alert_flags(t), vec![SignalAlert::Silent]);
+        assert!(nearly_silent.has_alerts(t));
+
+        let report = Advisor::with_thresholds(t).build_report(
+            vec![AuditInput {
+                endpoint: IoEndpoint::local_path("quiet.wav"),
+                probe: sample_probe(
+                    "wav",
+                    "pcm_s16le",
+                    Some(SampleFormat::Int(16)),
+                    2,
+                    48_000,
+                    Some(10.0),
+                ),
+                signal: nearly_silent,
+            }],
+            vec![],
+            0.1,
+            false,
+        );
+        assert!(
+            report
+                .recommendations
+                .iter()
+                .any(|r| r.rule == RecommendationRule::SilentAudio)
+        );
+        assert!(
+            !report
+                .recommendations
+                .iter()
+                .any(|r| r.rule == RecommendationRule::ExcessiveSilence)
+        );
+        assert!(report.files[0].has_alerts(t));
+
+        // 3. Multi-alert non-silent file emits canonical flag order + Display strings.
+        let multi = SignalMetrics {
+            lufs: Some(-10.0),
+            true_peak_dbtp: Some(-0.2),
+            dc_offset: Some(-0.01),
+            is_clipping: true,
+            is_silent: false,
+            silence: SilenceStats {
+                leading_secs: 1.5,
+                trailing_secs: 0.0,
+                total_secs: 1.5,
+                silence_ratio: 0.15,
+                ..SilenceStats::default()
+            },
+            is_dual_mono: Some(true),
+            ..SignalMetrics::default()
+        };
+        let alerts = multi.alert_flags(t);
+        assert_eq!(
+            alerts,
+            vec![
+                SignalAlert::Clipping,
+                SignalAlert::HotTruePeak,
+                SignalAlert::DcOffset,
+                SignalAlert::ExcessiveSilence,
+                SignalAlert::DualMono,
+            ]
+        );
+        let labels: Vec<&str> = alerts.iter().map(|a| a.as_str()).collect();
+        assert_eq!(labels, vec!["clip", "hot-tp", "dc", "silence", "dual-mono"]);
+        assert_eq!(SignalAlert::Silent.to_string(), "silent");
     }
 }

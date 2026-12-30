@@ -1,22 +1,27 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ffbach_core::{IoEndpoint, RecommendationRule};
 use ffbach_engine::{
-    AudioProber, AuditOptions, LocalAudioProber, ProcessSupervisor, audit_endpoints,
+    AudioProber, AuditDebugLog, AuditHooks, AuditOptions, LocalAudioProber, ProcessSupervisor,
+    audit_endpoints, audit_endpoints_with_hooks,
 };
 use tempfile::TempDir;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-fn ffmpeg_available() -> bool {
-    StdCommand::new("ffmpeg")
+fn assert_ffmpeg_available() {
+    let ok = StdCommand::new("ffmpeg")
         .arg("-version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .is_ok_and(|s| s.success())
+        .is_ok_and(|s| s.success());
+    assert!(
+        ok,
+        "ffmpeg must be available on PATH to run deep-audit E2E tests (run `cargo xtask check --fast` for offline unit tests)"
+    );
 }
 
 fn run_lavfi(args: &[&str], out: &Path) {
@@ -35,9 +40,7 @@ fn run_lavfi(args: &[&str], out: &Path) {
 
 #[tokio::test]
 async fn deep_audit_engine_e2e_synthetic_signals() {
-    if !ffmpeg_available() {
-        return;
-    }
+    assert_ffmpeg_available();
 
     let dir = TempDir::new().expect("tempdir");
 
@@ -175,6 +178,39 @@ async fn deep_audit_engine_e2e_synthetic_signals() {
     assert!(rules.contains(&RecommendationRule::DcOffset));
     assert!(rules.contains(&RecommendationRule::ExcessiveSilence));
     assert!(rules.contains(&RecommendationRule::SilentAudio));
+
+    // Debug mode emits both executed ffmpeg command and captured stderr via AuditHooks.
+    let debug_logs: Arc<Mutex<Vec<AuditDebugLog>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink_logs = Arc::clone(&debug_logs);
+    let debug_report = audit_endpoints_with_hooks(
+        Arc::clone(&prober),
+        PathBuf::from("ffmpeg"),
+        vec![endpoints[0].clone()],
+        AuditOptions::new().with_debug(true),
+        Arc::clone(&supervisor),
+        CancellationToken::new(),
+        AuditHooks::new().with_debug_sink(Arc::new(move |entry| {
+            sink_logs.lock().expect("lock debug logs").push(entry);
+        })),
+    )
+    .await;
+    assert_eq!(debug_report.audited_files, 1);
+    assert_eq!(debug_report.error_count, 0);
+    {
+        let recorded = debug_logs.lock().expect("lock debug logs");
+        assert!(
+            recorded.iter().any(|log| log.endpoint == endpoints[0]
+                && log.message.starts_with("command: ")
+                && log.message.contains("-filter_complex")),
+            "expected ffmpeg command debug log, got: {recorded:?}"
+        );
+        assert!(
+            recorded.iter().any(|log| log.endpoint == endpoints[0]
+                && log.message.starts_with("stderr:\n")
+                && log.message.contains("Parsed_astats_")),
+            "expected ffmpeg stderr debug log, got: {recorded:?}"
+        );
+    }
 
     // Pre-cancelled token returns immediately with cancelled == true.
     let cancel = CancellationToken::new();

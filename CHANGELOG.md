@@ -5,6 +5,24 @@ All notable changes to `ffbach` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-30
+
+### Added
+- Prebuilt Linux ARM64 release archives (`aarch64-unknown-linux-gnu` and static `aarch64-unknown-linux-musl`).
+- `NO_COLOR` and `CLICOLOR_FORCE` support for terminal color control.
+- `ffbach doctor` warnings when `flac`, `alac`, or `aac` encoders are missing.
+- `ffbach info --deep --debug` now prints the invoked FFmpeg command and stderr (to `stderr`, keeping `stdout` clean).
+
+### Changed
+- Minimum Supported Rust Version (MSRV) is now `1.89`.
+
+### Fixed
+- Native probing accuracy for `WAVE_FORMAT_EXTENSIBLE` (24-in-32, 6.1), MPEG Layer 1/2/3, AIFF/AIFF-C, WavPack, and multichannel Opus layouts.
+- Subprocess timeouts, cleanup, and bounded output capture during `ffprobe` fallback, capability probing, and `info --deep` audits.
+- `Ctrl+C`/`SIGTERM` cancellation while reading `stdin` (`-`) inputs (exits cleanly with code `130`).
+- `--dry-run` now respects `-q/--quiet`, and live per-file output is consistently routed to `stderr`.
+- Explicit `-j/--jobs` limits are now respected by Tail Optimization thread budgeting.
+
 ## [0.1.0] - 2026-12-22
 
 Initial public release of `ffbach`, a high-performance batch audio converter, inspector, and signal auditor written in Rust and powered by FFmpeg.
@@ -46,4 +64,5 @@ Initial public release of `ffbach`, a high-performance batch audio converter, in
 - Dual-licensed under `MIT OR Apache-2.0`, published under the canonical `ffbach` crate name with `cargo-binstall` metadata.
 - Prebuilt release archives for Windows (`x86_64-pc-windows-msvc`) and Linux (`x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`) with `SHA256SUMS.txt` checksums, `CHANGELOG.md`, and bundled shell completions (LF-normalized for Unix shells).
 
+[0.1.1]: https://github.com/LLLizard/ffbach/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/LLLizard/ffbach/releases/tag/v0.1.0

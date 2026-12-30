@@ -38,6 +38,14 @@ jobs:
             os: ubuntu-latest
             archive: tar.gz
             bin_name: ffbach
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            archive: tar.gz
+            bin_name: ffbach
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            archive: tar.gz
+            bin_name: ffbach
 
     steps:
       - name: Checkout repository
@@ -54,7 +62,7 @@ jobs:
           key: release-${{ matrix.target }}
 
       - name: Install musl toolchain (Linux musl)
-        if: matrix.target == 'x86_64-unknown-linux-musl'
+        if: endsWith(matrix.target, '-linux-musl')
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends musl-tools
@@ -92,8 +100,25 @@ jobs:
           BIN="target/${TARGET}/release/${BIN_NAME}"
           "${BIN}" --version
           "${BIN}" --help >/dev/null
-          if [[ "${TARGET}" == "x86_64-unknown-linux-musl" ]]; then
-            file "${BIN}"
+          if [[ "${TARGET}" == *-linux-* ]]; then
+            FILE_OUT="$(file "${BIN}")"
+            echo "${FILE_OUT}"
+            case "${TARGET}" in
+              x86_64-*)
+                echo "${FILE_OUT}" | grep -q 'x86-64'
+                ;;
+              aarch64-*)
+                echo "${FILE_OUT}" | grep -q 'ARM aarch64'
+                ;;
+            esac
+            if [[ "${TARGET}" == *-linux-musl ]]; then
+              echo "${FILE_OUT}" | grep -Eq 'statically linked|static-pie linked'
+              if readelf -d "${BIN}" 2>/dev/null | grep -q '(NEEDED)'; then
+                echo "::error::Expected static musl binary without dynamic NEEDED entries"
+                readelf -d "${BIN}"
+                exit 1
+              fi
+            fi
           fi
 
       - name: Package release archive (Linux)
@@ -197,10 +222,29 @@ jobs:
           merge-multiple: true
 
       - name: Generate SHA256SUMS.txt
+        shell: bash
         working-directory: dist
         run: |
           LC_ALL=C sha256sum ffbach-* | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
+          EXPECTED_TARGETS=(
+            "x86_64-pc-windows-msvc.zip"
+            "x86_64-unknown-linux-gnu.tar.gz"
+            "x86_64-unknown-linux-musl.tar.gz"
+            "aarch64-unknown-linux-gnu.tar.gz"
+            "aarch64-unknown-linux-musl.tar.gz"
+          )
+          LINE_COUNT="$(wc -l < SHA256SUMS.txt | tr -d '[:space:]')"
+          if [[ "${LINE_COUNT}" -ne "${#EXPECTED_TARGETS[@]}" ]]; then
+            echo "::error::Expected ${#EXPECTED_TARGETS[@]} release archives in SHA256SUMS.txt, found ${LINE_COUNT}"
+            exit 1
+          fi
+          for suffix in "${EXPECTED_TARGETS[@]}"; do
+            if ! grep -Fq -- "-${suffix}" SHA256SUMS.txt; then
+              echo "::error::Missing expected archive ending with -${suffix} in SHA256SUMS.txt"
+              exit 1
+            fi
+          done
 
       - name: Upload unified release bundle (with SHA256SUMS.txt)
         uses: actions/upload-artifact@v4

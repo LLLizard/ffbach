@@ -28,11 +28,15 @@ pub use atomic::{
     inspect_destination_states, remove_file_best_effort, rename_atomic, rename_atomic_blocking,
     temp_path_for_job, write_bytes_atomic,
 };
-pub use audit::{AuditOptions, AuditProgress, audit_endpoints, build_deep_audit_args};
+pub use audit::{
+    AuditDebugLog, AuditDebugSink, AuditHooks, AuditOptions, AuditProgress, audit_endpoints,
+    audit_endpoints_with_hooks, build_deep_audit_args,
+};
 pub use capabilities::{
     BinaryFingerprint, CAPABILITY_CACHE_SCHEMA_VERSION, CapabilityCacheEntry, CapabilityError,
-    CapabilityLookup, FFMPEG_PATH_ENV, FFPROBE_PATH_ENV, FfmpegCapabilities, FfmpegCapabilityCache,
-    default_cache_path, default_ffmpeg_binary, default_ffprobe_binary, derive_sibling_ffprobe,
+    CapabilityLookup, DEFAULT_CAPABILITY_QUERY_TIMEOUT, FFMPEG_PATH_ENV, FFPROBE_PATH_ENV,
+    FfmpegCapabilities, FfmpegCapabilityCache, default_cache_path, default_ffmpeg_binary,
+    default_ffprobe_binary, derive_sibling_ffprobe,
 };
 pub use discovery::{
     DiscoveredInput, DiscoveryError, DiscoveryOptions, DiscoveryReport, DiscoveryStats,
@@ -42,8 +46,8 @@ pub use dispatcher::{
     BatchDispatcher, BatchRunReport, DispatcherConfig, JobFailure, LOCAL_IO_CONCURRENCY_CAP,
     NETWORK_IO_CONCURRENCY_CAP, PreBatchFailure, ResolvedConcurrency, StorageHint, ThreadBudget,
     ThreadBudgetPolicy, WorkloadClass, classify_workload, compute_thread_budget,
-    detect_logical_cores, is_io_bound_job, is_network_or_unc_path, probe_endpoints,
-    resolve_concurrency, sort_jobs_lpt,
+    compute_thread_budget_with_cap, detect_logical_cores, is_io_bound_job, is_network_or_unc_path,
+    probe_endpoints, resolve_concurrency, sort_jobs_lpt,
 };
 pub use doctor::{
     BinaryCheck, BinaryStatus, CacheCheck, CacheStatus, DoctorError, DoctorOptions, DoctorReport,
@@ -329,6 +333,7 @@ mod tests {
         assert_owned_and_serde::<PreBatchFailure>();
         assert_owned_and_serde::<JobFailure>();
         assert_owned_and_serde::<BatchRunReport>();
+        assert_owned_and_serde::<AuditDebugLog>();
         assert_owned_and_serde::<AuditOptions>();
         assert_owned_and_serde::<AuditProgress>();
         assert_owned_and_serde::<DiscoveredInput>();

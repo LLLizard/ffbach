@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ffbach_core::{
-    CoverArtInfo, IoEndpoint, ProbeSource, SampleFormat, parse_ffprobe_json, probe_native,
+    CoverArtInfo, IoEndpoint, JobConfig, PlannerCapabilities, ProbeSource, SampleFormat,
+    TargetFormat, parse_ffprobe_json, plan_conversion, probe_native,
 };
 use ffbach_engine::{AudioProber, LocalAudioProber, ProbeError, ProcessSupervisor};
 use ffbach_testkit::shared_e2e_suite;
@@ -597,4 +598,332 @@ async fn prober_native_supports_secondary_aiff_and_ogg_containers() {
     assert_eq!(ogg_probe.channels, 2);
     assert_eq!(ogg_probe.sample_format, None);
     assert!(ogg_probe.duration_secs.is_some_and(|d| d > 0.4));
+}
+
+#[tokio::test]
+async fn prober_hardened_mpeg_aifc_wavpack_and_multichannel_opus_mapping() {
+    let dir = tempdir().expect("create temp dir");
+    let prober = LocalAudioProber::new();
+    let native_only = LocalAudioProber::with_ffprobe_path("ffprobe-must-not-be-invoked-binary");
+
+    let run_ffmpeg = |args: &[&str], out: &std::path::Path| {
+        let status = StdCommand::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args(args)
+            .arg(out)
+            .status()
+            .expect("spawn ffmpeg");
+        assert!(status.success(), "ffmpeg failed for {out:?} ({args:?})");
+    };
+
+    // 1. MP2 (MPEG Layer 2) must stay native and report codec "mp2", never "mp3".
+    let mp2_path = dir.path().join("layer2.mp2");
+    run_ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=0.3",
+            "-ac",
+            "2",
+            "-c:a",
+            "mp2",
+        ],
+        &mp2_path,
+    );
+    let mp2_probe = native_only
+        .probe(&IoEndpoint::local_path(&mp2_path))
+        .await
+        .expect("native MP2 probe");
+    assert_eq!(mp2_probe.probe_source, ProbeSource::Native);
+    assert_eq!(mp2_probe.codec, "mp2");
+    assert!(mp2_probe.is_lossy);
+
+    // 2. AIFF-C: fl32 and sowt stay native; alaw falls back to ffprobe.
+    let aifc_fl32 = dir.path().join("float.aifc");
+    run_ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=0.3",
+            "-ac",
+            "2",
+            "-c:a",
+            "pcm_f32be",
+        ],
+        &aifc_fl32,
+    );
+    let fl32_probe = native_only
+        .probe(&IoEndpoint::local_path(&aifc_fl32))
+        .await
+        .expect("native AIFF-C fl32 probe");
+    assert_eq!(fl32_probe.probe_source, ProbeSource::Native);
+    assert_eq!(fl32_probe.codec, "pcm_f32be");
+    assert_eq!(fl32_probe.sample_format, Some(SampleFormat::Float(32)));
+
+    let aifc_sowt = dir.path().join("sowt.aifc");
+    run_ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=0.3",
+            "-ac",
+            "2",
+            "-c:a",
+            "pcm_s16le",
+        ],
+        &aifc_sowt,
+    );
+    let sowt_probe = native_only
+        .probe(&IoEndpoint::local_path(&aifc_sowt))
+        .await
+        .expect("native AIFF-C sowt probe");
+    assert_eq!(sowt_probe.probe_source, ProbeSource::Native);
+    assert_eq!(sowt_probe.codec, "pcm_s16le");
+    assert_eq!(sowt_probe.sample_format, Some(SampleFormat::Int(16)));
+
+    let aifc_alaw = dir.path().join("alaw.aifc");
+    run_ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=0.3",
+            "-ac",
+            "2",
+            "-c:a",
+            "pcm_alaw",
+        ],
+        &aifc_alaw,
+    );
+    let alaw_probe = prober
+        .probe(&IoEndpoint::local_path(&aifc_alaw))
+        .await
+        .expect("AIFF-C alaw fallback probe");
+    assert_eq!(alaw_probe.probe_source, ProbeSource::FfprobeFallback);
+    assert_eq!(alaw_probe.codec, "pcm_alaw");
+
+    // 3. WavPack 32-bit IEEE float stays native with SampleFormat::Float(32); 5.1 WavPack probes cleanly.
+    let wv_f32 = dir.path().join("float.wv");
+    run_ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=0.3",
+            "-ac",
+            "2",
+            "-c:a",
+            "wavpack",
+            "-sample_fmt",
+            "fltp",
+        ],
+        &wv_f32,
+    );
+    let wv_f32_probe = native_only
+        .probe(&IoEndpoint::local_path(&wv_f32))
+        .await
+        .expect("native WavPack 32f probe");
+    assert_eq!(wv_f32_probe.probe_source, ProbeSource::Native);
+    assert_eq!(wv_f32_probe.codec, "wavpack");
+    assert!(!wv_f32_probe.is_lossy);
+    assert_eq!(wv_f32_probe.sample_format, Some(SampleFormat::Float(32)));
+
+    // 4. Multichannel 5.1 / 7.1 across MP4, Ogg, WavPack, and AIFF -> Opus mapping_family & real encode.
+    let cases: [(&str, &[&str], u16, &str, bool); 8] = [
+        (
+            "aac_51.m4a",
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=channel_layout=5.1:sample_rate=48000",
+                "-t",
+                "0.2",
+                "-c:a",
+                "aac",
+            ],
+            6,
+            "1",
+            true,
+        ),
+        (
+            "aac_71.m4a",
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=channel_layout=7.1:sample_rate=48000",
+                "-t",
+                "0.2",
+                "-c:a",
+                "aac",
+            ],
+            8,
+            "1",
+            false, // falls back to ffprobe due to lofty 0.22 channelConfiguration >= 7 quirk
+        ),
+        (
+            "alac_51.m4a",
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=channel_layout=5.1:sample_rate=48000",
+                "-t",
+                "0.2",
+                "-c:a",
+                "alac",
+            ],
+            6,
+            "1",
+            true,
+        ),
+        (
+            "vorbis_51.ogg",
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=channel_layout=5.1:sample_rate=48000",
+                "-t",
+                "0.2",
+                "-c:a",
+                "libvorbis",
+            ],
+            6,
+            "1",
+            true,
+        ),
+        (
+            "vorbis_71.ogg",
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=channel_layout=7.1:sample_rate=48000",
+                "-t",
+                "0.2",
+                "-c:a",
+                "libvorbis",
+            ],
+            8,
+            "1",
+            true,
+        ),
+        (
+            "opus_51.opus",
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=channel_layout=5.1:sample_rate=48000",
+                "-t",
+                "0.2",
+                "-c:a",
+                "libopus",
+                "-mapping_family",
+                "1",
+            ],
+            6,
+            "1",
+            true,
+        ),
+        (
+            "wv_51.wv",
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=channel_layout=5.1:sample_rate=48000",
+                "-t",
+                "0.2",
+                "-c:a",
+                "wavpack",
+            ],
+            6,
+            "1",
+            false,
+        ),
+        (
+            "aiff_51.aiff",
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=channel_layout=5.1:sample_rate=48000",
+                "-t",
+                "0.2",
+                "-c:a",
+                "pcm_s16be",
+            ],
+            6,
+            "255", // FFmpeg writes 5.1(side) CHAN chunk in AIFF -> must use mapping_family 255
+            false,
+        ),
+    ];
+
+    let mut opus_cfg = JobConfig::default();
+    opus_cfg.format = TargetFormat::Opus;
+    let caps = PlannerCapabilities::default();
+
+    for (name, gen_args, expected_ch, expected_mf, must_be_native) in cases {
+        let src = dir.path().join(name);
+        run_ffmpeg(gen_args, &src);
+
+        let probed = if must_be_native {
+            let p = native_only
+                .probe(&IoEndpoint::local_path(&src))
+                .await
+                .unwrap_or_else(|e| panic!("native probe failed for {name}: {e}"));
+            assert_eq!(
+                p.probe_source,
+                ProbeSource::Native,
+                "{name} must stay native"
+            );
+            p
+        } else {
+            prober
+                .probe(&IoEndpoint::local_path(&src))
+                .await
+                .unwrap_or_else(|e| panic!("probe failed for {name}: {e}"))
+        };
+
+        assert_eq!(probed.channels, expected_ch, "channel count for {name}");
+
+        let planned = plan_conversion(&probed, &opus_cfg, caps)
+            .unwrap_or_else(|e| panic!("plan_conversion failed for {name}: {e}"));
+        assert!(
+            planned
+                .plan
+                .codec_args
+                .windows(2)
+                .any(|w| w == ["-mapping_family", expected_mf]),
+            "{name} (layout={:?}) expected -mapping_family {expected_mf}, got {:?}",
+            probed.channel_layout,
+            planned.plan.codec_args
+        );
+
+        // Verify real FFmpeg transcode succeeds with planned filtergraph + codec_args.
+        let out_opus = dir.path().join(format!("{name}.out.opus"));
+        let mut cmd = StdCommand::new("ffmpeg");
+        cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .arg(&src)
+            .args(["-map", "0:a:0", "-vn"]);
+        if let Some(af) = planned.plan.audio_filtergraph() {
+            cmd.args(["-af", &af]);
+        }
+        cmd.args(["-c:a", &planned.plan.encoder])
+            .args(&planned.plan.codec_args)
+            .arg(&out_opus);
+        let status = cmd.status().expect("spawn ffmpeg opus transcode");
+        assert!(
+            status.success(),
+            "planned opus transcode failed for {name} (layout={:?}, args={:?})",
+            probed.channel_layout,
+            planned.plan.codec_args
+        );
+    }
 }
