@@ -367,7 +367,7 @@ pub struct ConvertArgs {
     #[arg(long = "keep-cover", conflicts_with = "strip_cover", help_heading = HEADING_DSP_COVER)]
     pub keep_cover: bool,
 
-    /// Maximum concurrent workers (defaults to automatic CPU/I/O sizing).
+    /// Maximum concurrent workers and FFmpeg thread budget cap (defaults to automatic CPU/I/O sizing).
     #[arg(short = 'j', long = "jobs", value_name = "N", help_heading = HEADING_PERF_DIAG)]
     pub jobs: Option<NonZeroUsize>,
 
@@ -431,7 +431,7 @@ pub struct InfoArgs {
     #[arg(short = 'j', long = "jobs", value_name = "N")]
     pub jobs: Option<NonZeroUsize>,
 
-    /// Print verbose FFmpeg diagnostics on errors.
+    /// Print full FFmpeg commands (in `--deep`) and verbose stderr diagnostics.
     #[arg(long = "debug")]
     pub debug: bool,
 }

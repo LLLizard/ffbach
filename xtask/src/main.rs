@@ -27,14 +27,19 @@ Commands:
   clean-fixtures  Remove cached synthetic E2E fixtures under target/ffbach-test-fixtures
 
 Check options:
-  --fast          Format, Clippy, and pure offline unit/proptest suite (no FFmpeg required)
-  --full          Include #[ignore] stress/tuning tests, doc-tests, and cargo doc (-D warnings)
-  --ci            CI mode (implies --full, nextest --profile ci, GitHub Actions log groups)
-  --agent         Compact output (prints full command output only on failure)
-  --security      Also run cargo-deny and cargo-audit after tests
-  --no-nextest    Force standard `cargo test` even when `cargo-nextest` is installed
-  -h, --help      Show this help message
+  --fast            Format, Clippy, and pure offline unit/proptest suite (no FFmpeg required)
+  -p, --package PKG Scope `--fast` checks to specific workspace package(s) (repeatable)
+  --full            Include #[ignore] stress/tuning tests, doc-tests, and cargo doc (-D warnings)
+  --ci              CI mode (implies --full, nextest --profile ci, GitHub Actions log groups)
+  --agent           Compact output (prints bounded failure output only on error)
+  --security        Also run cargo-deny and cargo-audit after tests
+  --no-nextest      Force standard `cargo test` even when `cargo-nextest` is installed
+  -h, --help        Show this help message
 ";
+
+const AGENT_FAILURE_HEAD_LINES: usize = 80;
+const AGENT_FAILURE_TAIL_LINES: usize = 40;
+const AGENT_FAILURE_MAX_LINES: usize = AGENT_FAILURE_HEAD_LINES + AGENT_FAILURE_TAIL_LINES;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CheckMode {
@@ -50,6 +55,7 @@ struct CheckOptions {
     agent: bool,
     security: bool,
     no_nextest: bool,
+    packages: Vec<String>,
 }
 
 impl Default for CheckOptions {
@@ -59,6 +65,7 @@ impl Default for CheckOptions {
             agent: false,
             security: false,
             no_nextest: false,
+            packages: Vec::new(),
         }
     }
 }
@@ -134,23 +141,53 @@ fn parse_args(args: &[String]) -> Result<TaskCommand, String> {
     }
 }
 
+fn push_unique_package(packages: &mut Vec<String>, pkg: &str) -> Result<(), String> {
+    let trimmed = pkg.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return Err("missing package name after -p/--package".to_string());
+    }
+    if !packages.iter().any(|existing| existing == trimmed) {
+        packages.push(trimmed.to_string());
+    }
+    Ok(())
+}
+
 fn parse_check_args(args: &[String]) -> Result<TaskCommand, String> {
     let mut opts = CheckOptions::default();
     let mut saw_fast = false;
     let mut saw_full = false;
     let mut saw_ci = false;
 
-    for arg in args {
-        match arg.as_str() {
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        match arg {
             "--fast" => saw_fast = true,
             "--full" | "-f" => saw_full = true,
             "--ci" => saw_ci = true,
             "--agent" | "-a" => opts.agent = true,
             "--security" => opts.security = true,
             "--no-nextest" => opts.no_nextest = true,
+            "-p" | "--package" => {
+                let Some(next) = args.get(idx + 1) else {
+                    return Err("missing package name after -p/--package".to_string());
+                };
+                push_unique_package(&mut opts.packages, next)?;
+                idx += 1;
+            }
             "-h" | "--help" => return Ok(TaskCommand::Help),
-            other => return Err(format!("unknown argument for check: {other}")),
+            other => {
+                if let Some(pkg) = other
+                    .strip_prefix("--package=")
+                    .or_else(|| other.strip_prefix("-p="))
+                {
+                    push_unique_package(&mut opts.packages, pkg)?;
+                } else {
+                    return Err(format!("unknown argument for check: {other}"));
+                }
+            }
         }
+        idx += 1;
     }
 
     if saw_fast && (saw_full || saw_ci) {
@@ -166,6 +203,10 @@ fn parse_check_args(args: &[String]) -> Result<TaskCommand, String> {
     } else {
         CheckMode::Standard
     };
+
+    if !opts.packages.is_empty() && opts.mode != CheckMode::Fast {
+        return Err("--package/-p is only supported with --fast".to_string());
+    }
 
     Ok(TaskCommand::Check(opts))
 }
@@ -191,18 +232,59 @@ fn tool_succeeds(program: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> bool {
         .is_ok_and(|status| status.success())
 }
 
+fn target_dir(workspace_root: &Path) -> PathBuf {
+    if let Some(dir) = env::var_os("CARGO_TARGET_DIR")
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir);
+    }
+    workspace_root.join("target")
+}
+
 fn fixture_cache_dir(workspace_root: &Path) -> PathBuf {
     if let Some(override_dir) = env::var_os("FFBACH_TEST_FIXTURE_DIR")
         && !override_dir.is_empty()
     {
         return PathBuf::from(override_dir);
     }
-    if let Some(target_dir) = env::var_os("CARGO_TARGET_DIR")
-        && !target_dir.is_empty()
-    {
-        return PathBuf::from(target_dir).join("ffbach-test-fixtures");
+    target_dir(workspace_root).join("ffbach-test-fixtures")
+}
+
+fn agent_failure_log_path(workspace_root: &Path) -> PathBuf {
+    target_dir(workspace_root).join("xtask-last-failure.log")
+}
+
+fn combine_command_output(stdout: &[u8], stderr: &[u8]) -> String {
+    let mut combined = String::from_utf8_lossy(stdout).into_owned();
+    let err = String::from_utf8_lossy(stderr);
+    if !combined.is_empty() && !combined.ends_with('\n') && !err.is_empty() {
+        combined.push('\n');
     }
-    workspace_root.join("target").join("ffbach-test-fixtures")
+    combined.push_str(&err);
+    combined
+}
+
+fn format_agent_failure_output(combined: &str, log_path: &Path) -> (String, bool) {
+    let lines: Vec<&str> = combined.lines().collect();
+    if lines.len() <= AGENT_FAILURE_MAX_LINES {
+        return (combined.to_string(), false);
+    }
+
+    let omitted = lines.len() - AGENT_FAILURE_MAX_LINES;
+    let mut out = String::new();
+    for line in &lines[..AGENT_FAILURE_HEAD_LINES] {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "... [truncated {omitted} lines; full output saved to {}] ...\n",
+        log_path.display()
+    ));
+    for line in &lines[lines.len() - AGENT_FAILURE_TAIL_LINES..] {
+        out.push_str(line);
+        out.push('\n');
+    }
+    (out, true)
 }
 
 fn run_clean_fixtures(workspace_root: &Path) -> ExitCode {
@@ -251,6 +333,18 @@ fn rustdoc_warnings_env(existing: Option<&str>) -> String {
     }
 }
 
+fn is_bin_only_package(pkg: &str) -> bool {
+    matches!(pkg, "ffbach" | "xtask")
+}
+
+fn scoped_target_flags(packages: &[&str]) -> &'static [&'static str] {
+    if packages.iter().all(|pkg| is_bin_only_package(pkg)) {
+        &["--bins"]
+    } else {
+        &["--lib", "--bins"]
+    }
+}
+
 fn build_check_steps(
     cargo: &OsString,
     opts: &CheckOptions,
@@ -273,29 +367,151 @@ fn build_check_steps(
         env: Vec::new(),
     });
 
-    // 2. Clippy across all targets & features (-D warnings)
-    let mut clippy_args = vec![
-        "clippy".to_string(),
-        "--workspace".to_string(),
-        "--all-targets".to_string(),
-        "--all-features".to_string(),
-    ];
-    if opts.agent {
-        clippy_args.push("--quiet".to_string());
-        clippy_args.push("--message-format=short".to_string());
+    // 2. Clippy (-D warnings)
+    let scoped_fast = opts.mode == CheckMode::Fast && !opts.packages.is_empty();
+    let has_core = opts.packages.iter().any(|p| p == "ffbach-core");
+    let has_xtask = opts.packages.iter().any(|p| p == "xtask");
+
+    if scoped_fast {
+        let pkg_refs: Vec<&str> = opts.packages.iter().map(String::as_str).collect();
+        let mut clippy_args = vec!["clippy".to_string()];
+        for pkg in &opts.packages {
+            clippy_args.push("-p".to_string());
+            clippy_args.push(pkg.clone());
+        }
+        clippy_args.extend(
+            scoped_target_flags(&pkg_refs)
+                .iter()
+                .map(|flag| (*flag).to_string()),
+        );
+        clippy_args.push("--all-features".to_string());
+        if opts.packages.len() == 1 && has_core {
+            clippy_args.extend(["--test".to_string(), "probe_proptest".to_string()]);
+        }
+        if opts.agent {
+            clippy_args.push("--quiet".to_string());
+            clippy_args.push("--message-format=short".to_string());
+        }
+        clippy_args.extend(["--".to_string(), "-D".to_string(), "warnings".to_string()]);
+        steps.push(Step {
+            label: format!("cargo {}", clippy_args.join(" ")),
+            program: cargo.clone(),
+            args: clippy_args,
+            env: Vec::new(),
+        });
+
+        if opts.packages.len() > 1 && has_core {
+            let mut prop_clippy_args = vec![
+                "clippy".to_string(),
+                "-p".to_string(),
+                "ffbach-core".to_string(),
+                "--test".to_string(),
+                "probe_proptest".to_string(),
+                "--all-features".to_string(),
+            ];
+            if opts.agent {
+                prop_clippy_args.push("--quiet".to_string());
+                prop_clippy_args.push("--message-format=short".to_string());
+            }
+            prop_clippy_args.extend(["--".to_string(), "-D".to_string(), "warnings".to_string()]);
+            steps.push(Step {
+                label: format!("cargo {}", prop_clippy_args.join(" ")),
+                program: cargo.clone(),
+                args: prop_clippy_args,
+                env: Vec::new(),
+            });
+        }
+    } else {
+        let mut clippy_args = vec![
+            "clippy".to_string(),
+            "--workspace".to_string(),
+            "--all-targets".to_string(),
+            "--all-features".to_string(),
+        ];
+        if opts.agent {
+            clippy_args.push("--quiet".to_string());
+            clippy_args.push("--message-format=short".to_string());
+        }
+        clippy_args.extend(["--".to_string(), "-D".to_string(), "warnings".to_string()]);
+        steps.push(Step {
+            label: format!("cargo {}", clippy_args.join(" ")),
+            program: cargo.clone(),
+            args: clippy_args,
+            env: Vec::new(),
+        });
     }
-    clippy_args.extend(["--".to_string(), "-D".to_string(), "warnings".to_string()]);
-    steps.push(Step {
-        label: format!("cargo {}", clippy_args.join(" ")),
-        program: cargo.clone(),
-        args: clippy_args,
-        env: Vec::new(),
-    });
 
     // 3. Tests
     // Exclude `xtask` from workspace-wide test invocations to avoid relinking the running
     // `target/debug/xtask.exe` binary on Windows, then test `xtask` unit tests explicitly.
     match opts.mode {
+        CheckMode::Fast if scoped_fast => {
+            let non_xtask: Vec<&str> = opts
+                .packages
+                .iter()
+                .map(String::as_str)
+                .filter(|p| *p != "xtask")
+                .collect();
+            if !non_xtask.is_empty() {
+                let mut unit_args = vec!["test".to_string()];
+                for pkg in &non_xtask {
+                    unit_args.push("-p".to_string());
+                    unit_args.push((*pkg).to_string());
+                }
+                unit_args.extend(
+                    scoped_target_flags(&non_xtask)
+                        .iter()
+                        .map(|flag| (*flag).to_string()),
+                );
+                if opts.agent {
+                    unit_args.push("--quiet".to_string());
+                }
+                steps.push(Step {
+                    label: format!("cargo {} (scoped offline unit tests)", unit_args.join(" ")),
+                    program: cargo.clone(),
+                    args: unit_args,
+                    env: Vec::new(),
+                });
+            }
+
+            if has_core {
+                let mut prop_args = vec![
+                    "test".to_string(),
+                    "-p".to_string(),
+                    "ffbach-core".to_string(),
+                    "--test".to_string(),
+                    "probe_proptest".to_string(),
+                ];
+                if opts.agent {
+                    prop_args.push("--quiet".to_string());
+                }
+                steps.push(Step {
+                    label: format!("cargo {}", prop_args.join(" ")),
+                    program: cargo.clone(),
+                    args: prop_args,
+                    env: Vec::new(),
+                });
+            }
+
+            if has_xtask {
+                let mut xtask_args = vec![
+                    "test".to_string(),
+                    "-p".to_string(),
+                    "xtask".to_string(),
+                    "--bin".to_string(),
+                    "xtask".to_string(),
+                ];
+                if opts.agent {
+                    xtask_args.push("--quiet".to_string());
+                }
+                steps.push(Step {
+                    label: format!("cargo {}", xtask_args.join(" ")),
+                    program: cargo.clone(),
+                    args: xtask_args,
+                    env: Vec::new(),
+                });
+            }
+        }
         CheckMode::Fast => {
             let mut unit_args = vec![
                 "test".to_string(),
@@ -546,8 +762,16 @@ fn execute_steps(workspace_root: &Path, steps: &[Step], agent: bool) -> ExitCode
                 Ok(output) => {
                     let code = output.status.code().unwrap_or(1);
                     println!("[FAIL] {} (exit code: {code})", step.label);
-                    let _ = io::stdout().write_all(&output.stdout);
-                    let _ = io::stdout().write_all(&output.stderr);
+                    let combined = combine_command_output(&output.stdout, &output.stderr);
+                    let log_path = agent_failure_log_path(workspace_root);
+                    let (rendered, truncated) = format_agent_failure_output(&combined, &log_path);
+                    if truncated {
+                        if let Some(parent) = log_path.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        let _ = fs::write(&log_path, combined.as_bytes());
+                    }
+                    let _ = io::stdout().write_all(rendered.as_bytes());
                     return ExitCode::from(u8::try_from(code.clamp(1, 255)).unwrap_or(1));
                 }
                 Err(err) => {
@@ -681,5 +905,136 @@ mod tests {
                 .starts_with(&s(&["deny", "--all-features", "check"]))
         );
         assert!(full_steps[7].args.starts_with(&s(&["audit"])));
+    }
+
+    #[test]
+    fn check_fast_package_scoping_plan_and_validation() {
+        // `-p` / `--package` must fail fast outside `--fast` or without a value.
+        assert!(parse_args(&s(&["check", "-p", "ffbach-core"])).is_err());
+        assert!(parse_args(&s(&["check", "--full", "-p", "ffbach-core"])).is_err());
+        assert!(parse_args(&s(&["check", "--ci", "--package=ffbach-core"])).is_err());
+        assert!(parse_args(&s(&["check", "--fast", "-p"])).is_err());
+        assert!(parse_args(&s(&["check", "--fast", "-p", "--agent"])).is_err());
+        assert!(parse_args(&s(&["check", "--fast", "--package="])).is_err());
+
+        let cargo = OsString::from("cargo");
+
+        // Single crate (`ffbach-core`): fmt + single clippy (incl. probe_proptest) + unit + proptest.
+        let TaskCommand::Check(core_opts) = parse_args(&s(&[
+            "check",
+            "--fast",
+            "-p",
+            "ffbach-core",
+            "--package=ffbach-core",
+            "--agent",
+        ]))
+        .unwrap() else {
+            panic!("expected Check");
+        };
+        assert_eq!(core_opts.packages, s(&["ffbach-core"]));
+        let core_steps = build_check_steps(&cargo, &core_opts, true, None);
+        assert_eq!(core_steps.len(), 4);
+        assert!(core_steps[0].args.starts_with(&s(&["fmt", "--all"])));
+        assert!(
+            core_steps[1]
+                .args
+                .starts_with(&s(&["clippy", "-p", "ffbach-core"]))
+        );
+        assert!(core_steps[1].args.contains(&"--lib".to_string()));
+        assert!(core_steps[1].args.contains(&"--bins".to_string()));
+        assert!(core_steps[1].args.contains(&"probe_proptest".to_string()));
+        assert!(!core_steps[1].args.contains(&"--all-targets".to_string()));
+        assert!(
+            core_steps[2]
+                .args
+                .starts_with(&s(&["test", "-p", "ffbach-core"]))
+        );
+        assert!(core_steps[3].args.contains(&"probe_proptest".to_string()));
+
+        // `ffbach` package only (bin-only): fmt + clippy(--bins, no --lib) + unit tests.
+        let TaskCommand::Check(cli_opts) =
+            parse_args(&s(&["check", "--fast", "--package", "ffbach", "--agent"])).unwrap()
+        else {
+            panic!("expected Check");
+        };
+        let cli_steps = build_check_steps(&cargo, &cli_opts, true, None);
+        assert_eq!(cli_steps.len(), 3);
+        assert!(
+            cli_steps[1]
+                .args
+                .starts_with(&s(&["clippy", "-p", "ffbach"]))
+        );
+        assert!(cli_steps[1].args.contains(&"--bins".to_string()));
+        assert!(!cli_steps[1].args.contains(&"--lib".to_string()));
+        assert!(cli_steps[2].args.starts_with(&s(&["test", "-p", "ffbach"])));
+        assert!(cli_steps[2].args.contains(&"--bins".to_string()));
+        assert!(!cli_steps[2].args.contains(&"--lib".to_string()));
+
+        // `xtask` package only (bin-only): fmt + clippy(--bins, no --lib) + xtask bin test.
+        let TaskCommand::Check(xtask_opts) =
+            parse_args(&s(&["check", "--fast", "-p=xtask"])).unwrap()
+        else {
+            panic!("expected Check");
+        };
+        let xtask_steps = build_check_steps(&cargo, &xtask_opts, true, None);
+        assert_eq!(xtask_steps.len(), 3);
+        assert!(
+            xtask_steps[1]
+                .args
+                .starts_with(&s(&["clippy", "-p", "xtask"]))
+        );
+        assert!(xtask_steps[1].args.contains(&"--bins".to_string()));
+        assert!(!xtask_steps[1].args.contains(&"--lib".to_string()));
+        assert!(
+            xtask_steps[2]
+                .args
+                .starts_with(&s(&["test", "-p", "xtask", "--bin", "xtask"]))
+        );
+
+        // Mixed bin-only + lib package (`ffbach` + `ffbach-core`): passes `--lib --bins`.
+        let TaskCommand::Check(mixed_opts) = parse_args(&s(&[
+            "check",
+            "--fast",
+            "-p",
+            "ffbach",
+            "-p",
+            "ffbach-core",
+        ]))
+        .unwrap() else {
+            panic!("expected Check");
+        };
+        let mixed_steps = build_check_steps(&cargo, &mixed_opts, true, None);
+        assert_eq!(mixed_steps.len(), 5);
+        assert!(mixed_steps[1].args.contains(&"--lib".to_string()));
+        assert!(mixed_steps[1].args.contains(&"--bins".to_string()));
+        assert!(mixed_steps[2].args.contains(&"probe_proptest".to_string()));
+        assert!(mixed_steps[3].args.contains(&"--lib".to_string()));
+        assert!(mixed_steps[3].args.contains(&"--bins".to_string()));
+    }
+
+    #[test]
+    fn agent_failure_output_truncates_only_above_threshold() {
+        let log_path = Path::new("target/xtask-last-failure.log");
+
+        let exact: String = (1..=AGENT_FAILURE_MAX_LINES)
+            .map(|n| format!("line-{n}\n"))
+            .collect();
+        let (rendered_exact, truncated_exact) = format_agent_failure_output(&exact, log_path);
+        assert!(!truncated_exact);
+        assert_eq!(rendered_exact, exact);
+
+        let oversized_total = AGENT_FAILURE_MAX_LINES + 50;
+        let oversized: String = (1..=oversized_total)
+            .map(|n| format!("line-{n}\n"))
+            .collect();
+        let (rendered, truncated) = format_agent_failure_output(&oversized, log_path);
+        assert!(truncated);
+        assert!(rendered.contains("line-1\n"));
+        assert!(rendered.contains(&format!("line-{AGENT_FAILURE_HEAD_LINES}\n")));
+        assert!(!rendered.contains(&format!("line-{}\n", AGENT_FAILURE_HEAD_LINES + 1)));
+        assert!(rendered.contains("truncated 50 lines"));
+        assert!(rendered.contains("xtask-last-failure.log"));
+        assert!(rendered.contains(&format!("line-{oversized_total}\n")));
+        assert_eq!(rendered.lines().count(), AGENT_FAILURE_MAX_LINES + 1);
     }
 }

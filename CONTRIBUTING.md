@@ -4,10 +4,10 @@ Thank you for your interest in contributing to `ffbach`! This guide covers the d
 
 ## Supported Platforms & Prerequisites
 
-`ffbach` targets **Windows** (`x86_64-pc-windows-msvc`) and **Linux** (`x86_64-unknown-linux-gnu` and `x86_64-unknown-linux-musl`). macOS is currently out of scope — please keep Linux and Windows compatibility first-class and avoid macOS-specific code or CI jobs.
+`ffbach` targets **Windows** (`x86_64-pc-windows-msvc`) and **Linux** (`x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`, and `aarch64-unknown-linux-musl`). macOS is currently out of scope — please keep Linux and Windows compatibility first-class and avoid macOS-specific code or CI jobs.
 
 ### Required Tools
-- **Rust toolchain:** `1.88+` (Edition 2024) with `rustfmt` and `clippy`.
+- **Rust toolchain:** `1.89+` (Edition 2024) with `rustfmt` and `clippy`.
 - **FFmpeg & ffprobe:** Required in `PATH` for full end-to-end tests. Build with `--enable-libsoxr` to exercise adaptive high-quality resampling tests.
 
 ### Optional Recommended Tools
@@ -49,7 +49,7 @@ cargo xtask clean-fixtures
 - **Pure unit tests (`crates/*/src/*.rs`):** Must remain strictly offline and spawn zero `ffmpeg`/`ffprobe` or OS subprocesses so `cargo xtask check --fast` stays sub-second.
 - **FFmpeg & subprocess E2E tests:** Add new cases as modules inside the existing consolidated E2E binaries rather than creating new `tests/*_e2e.rs` files:
   - `crates/ffbach-engine/tests/e2e/`
-  - `crates/ffbach-cli/tests/cli_e2e.rs`
+  - `crates/ffbach-cli/tests/cli_e2e/`
   - `crates/ffbach-testkit/tests/e2e/`
 - **Fixtures:** Reuse `ffbach-testkit`'s on-disk cached fixtures (`shared_e2e_suite()`, `shared_long_wav()`). Treat shared fixtures as strictly read-only — copy them into a `TempDir` before destructive (`--in-place`, `--delete-source`) tests.
 - **DSP & codec changes:** Verify real output stream parameters via `ffprobe` and confirm zero trailing `auto_aresample` between the final `aresample` stage and `format_out` using `ffbach-testkit` verbose filtergraph helpers.

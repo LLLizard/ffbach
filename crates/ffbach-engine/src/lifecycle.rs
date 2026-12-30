@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Child;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -437,7 +438,10 @@ pub fn is_process_alive(pid: u32) -> bool {
 
     #[cfg(unix)]
     {
-        if pid == 0 {
+        let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        if raw_pid <= 0 {
             return false;
         }
         #[cfg(target_os = "linux")]
@@ -446,14 +450,14 @@ pub fn is_process_alive(pid: u32) -> bool {
         {
             return !rest.trim_start().starts_with('Z');
         }
-        std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false)
+        // SAFETY: `raw_pid` is strictly positive (`> 0`), and signal `0` performs only an
+        // existence/permission check without delivering any signal to the target process.
+        let rc = unsafe { libc::kill(raw_pid, 0) };
+        if rc == 0 {
+            true
+        } else {
+            io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        }
     }
 
     #[cfg(not(any(windows, unix)))]
@@ -754,6 +758,35 @@ impl ChildTreeGuard {
         }
     }
 
+    /// Creates OS-level per-child process-tree containment without a [`ProcessSupervisor`],
+    /// allocating a dedicated Win32 Job Object on Windows (degrading non-fatally to
+    /// [`Self::fallback_for_child`] when blocked by a sandbox) or tracking the child's process
+    /// group on Unix.
+    pub(crate) fn supervise_or_fallback(child: &Child) -> Option<Self> {
+        #[cfg(windows)]
+        {
+            if let Some(raw_handle) = child.raw_handle()
+                && let Ok(job) = win32_job::Win32JobObject::create()
+                && job.assign_raw_handle(raw_handle).is_ok()
+            {
+                return Some(Self {
+                    job: Some(job),
+                    fallback_pid: None,
+                });
+            }
+            Self::fallback_for_child(child)
+        }
+        #[cfg(unix)]
+        {
+            Self::fallback_for_child(child)
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = child;
+            None
+        }
+    }
+
     /// Explicitly terminates every process in the child tree and releases OS containment state.
     pub fn terminate_and_close(mut self) {
         #[cfg(windows)]
@@ -811,6 +844,30 @@ impl Drop for ChildTreeGuard {
             kill_process_group(pgid);
         }
     }
+}
+
+/// Drains an async child pipe to EOF while retaining at most `max_bytes` in memory.
+pub(crate) async fn drain_pipe_capped<R: AsyncRead + Unpin>(
+    pipe: &mut Option<R>,
+    max_bytes: usize,
+) -> Vec<u8> {
+    let Some(reader) = pipe.as_mut() else {
+        return Vec::new();
+    };
+    let mut captured = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let remaining = max_bytes.saturating_sub(captured.len());
+                if remaining > 0 {
+                    captured.extend_from_slice(&chunk[..n.min(remaining)]);
+                }
+            }
+        }
+    }
+    captured
 }
 
 /// RAII guard unregistering a child PID from [`ProcessSupervisor`] when dropped.
@@ -964,9 +1021,10 @@ mod tests {
     }
 
     #[test]
-    fn current_process_is_alive_and_pid_zero_is_not() {
+    fn current_process_is_alive_and_invalid_pids_are_not() {
         assert!(is_process_alive(std::process::id()));
         assert!(!is_process_alive(0));
+        assert!(!is_process_alive(u32::MAX));
     }
 
     #[test]

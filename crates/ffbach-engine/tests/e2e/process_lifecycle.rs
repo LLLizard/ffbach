@@ -902,3 +902,155 @@ async fn e2e_unix_process_group_kills_wrapper_grandchildren() {
         "grandchild pid {grandchild_pid} must be terminated via Unix process group kill"
     );
 }
+
+fn write_grandchild_probe_wrapper(dir: &Path, pid_dir: &Path, stem: &str) -> PathBuf {
+    fs::create_dir_all(pid_dir).expect("create pid dir");
+
+    #[cfg(windows)]
+    {
+        let ps1 = dir.join(format!("{stem}.ps1"));
+        let cmd = dir.join(format!("{stem}.cmd"));
+        let ps_body = r#"param([string]$PidDir)
+$p = Start-Process -FilePath 'ffmpeg' -ArgumentList '-hide_banner','-nostdin','-v','error','-f','lavfi','-i','anullsrc=r=8000:d=30','-af','arealtime','-f','null','-' -PassThru -WindowStyle Hidden
+$tmp = Join-Path $PidDir ("{0}.tmp" -f $p.Id)
+$dst = Join-Path $PidDir ("{0}.pid" -f $p.Id)
+[System.IO.File]::WriteAllText($tmp, $p.Id.ToString())
+Move-Item -LiteralPath $tmp -Destination $dst -Force
+$p.WaitForExit()
+"#;
+        fs::write(&ps1, ps_body).expect("write wrapper ps1");
+        let cmd_body = format!(
+            "@powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\" \"{}\"\r\n",
+            ps1.display(),
+            pid_dir.display()
+        );
+        fs::write(&cmd, cmd_body).expect("write wrapper cmd");
+        cmd
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join(format!("{stem}.sh"));
+        let body = format!(
+            "#!/bin/sh\nffmpeg -hide_banner -nostdin -v error -f lavfi -i anullsrc=r=8000:d=30 -af arealtime -f null - >/dev/null 2>&1 &\nchild_pid=$!\nprintf '%s\\n' \"$child_pid\" > \"{0}/$child_pid.tmp\" && mv \"{0}/$child_pid.tmp\" \"{0}/$child_pid.pid\"\nwait \"$child_pid\"\n",
+            pid_dir.display()
+        );
+        fs::write(&script, body).expect("write wrapper sh");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))
+            .expect("chmod +x wrapper sh");
+        script
+    }
+}
+
+fn read_recorded_pids(pid_dir: &Path) -> Vec<u32> {
+    let Ok(entries) = fs::read_dir(pid_dir) else {
+        return Vec::new();
+    };
+    let mut pids = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("pid")
+            && let Ok(raw) = fs::read_to_string(&path)
+            && let Ok(pid) = raw.trim().parse::<u32>()
+        {
+            pids.push(pid);
+        }
+    }
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_prober_without_supervisor_kills_wrapper_grandchild_on_timeout_and_cancel() {
+    let dir = TempDir::new().expect("create temp dir");
+    let mkv_stub = dir.path().join("slow_probe.mkv");
+    fs::write(&mkv_stub, b"stub-mkv").expect("write mkv stub");
+    let endpoint = IoEndpoint::local_path(&mkv_stub);
+
+    // 1. Cooperative cancellation WITHOUT attaching a ProcessSupervisor must still kill the
+    //    wrapper + grandchild process tree via ChildTreeGuard::fallback_for_child.
+    let pid_dir_cancel = dir.path().join("pids_cancel");
+    let wrapper_cancel =
+        write_grandchild_probe_wrapper(dir.path(), &pid_dir_cancel, "ffprobe_cancel");
+    let prober_cancel = LocalAudioProber::with_ffprobe_path(&wrapper_cancel);
+    let cancel = CancellationToken::new();
+    let probe_cancel = cancel.clone();
+    let ep_cancel = endpoint.clone();
+    let handle = tokio::spawn(async move {
+        prober_cancel
+            .probe_cancellable(&ep_cancel, probe_cancel)
+            .await
+    });
+
+    let started = wait_until(Duration::from_secs(10), || {
+        !read_recorded_pids(&pid_dir_cancel).is_empty()
+    })
+    .await;
+    assert!(
+        started,
+        "expected wrapper to spawn and record grandchild pid"
+    );
+
+    let cancel_pids = read_recorded_pids(&pid_dir_cancel);
+    for &pid in &cancel_pids {
+        assert!(
+            is_process_alive(pid),
+            "grandchild pid {pid} should be alive before cancellation"
+        );
+    }
+
+    cancel.cancel();
+    let cancel_res = handle.await.expect("cancel probe task must not panic");
+    assert!(
+        matches!(cancel_res, Err(ProbeError::Cancelled { .. })),
+        "expected ProbeError::Cancelled, got {cancel_res:?}"
+    );
+
+    for pid in read_recorded_pids(&pid_dir_cancel) {
+        let dead = wait_until(Duration::from_secs(3), || !is_process_alive(pid)).await;
+        assert!(
+            dead,
+            "unsupervised LocalAudioProber cancel left orphan grandchild pid={pid}"
+        );
+    }
+
+    // 2. Timeout WITHOUT attaching a ProcessSupervisor must kill the wrapper + grandchild tree.
+    let pid_dir_timeout = dir.path().join("pids_timeout");
+    let wrapper_timeout =
+        write_grandchild_probe_wrapper(dir.path(), &pid_dir_timeout, "ffprobe_timeout");
+    let prober_timeout = LocalAudioProber::with_ffprobe_path(&wrapper_timeout)
+        .with_ffprobe_timeout(Duration::from_secs(3));
+
+    let started_at = Instant::now();
+    let timeout_err = prober_timeout
+        .probe_cancellable(&endpoint, CancellationToken::new())
+        .await
+        .expect_err("hung ffprobe wrapper must time out");
+    assert!(
+        started_at.elapsed() < Duration::from_secs(10),
+        "timeout should complete promptly, elapsed={:?}",
+        started_at.elapsed()
+    );
+    assert!(
+        matches!(
+            timeout_err,
+            ProbeError::FallbackFailed { ref message, .. } if message.contains("timed out")
+        ),
+        "expected timeout FallbackFailed error, got {timeout_err:?}"
+    );
+
+    let timeout_pids = read_recorded_pids(&pid_dir_timeout);
+    assert!(
+        !timeout_pids.is_empty(),
+        "expected wrapper to record grandchild pid before timeout fired"
+    );
+    for pid in timeout_pids {
+        let dead = wait_until(Duration::from_secs(3), || !is_process_alive(pid)).await;
+        assert!(
+            dead,
+            "unsupervised LocalAudioProber timeout left orphan grandchild pid={pid}"
+        );
+    }
+}

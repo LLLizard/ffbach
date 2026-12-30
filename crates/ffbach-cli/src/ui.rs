@@ -1,6 +1,7 @@
 //! Terminal UI (`indicatif` ~10 FPS on TTY), non-TTY linear log mode, and `--quiet` mode.
 
 use std::env;
+use std::ffi::OsStr;
 use std::time::{Duration, Instant};
 
 use console::Term;
@@ -28,9 +29,11 @@ const GLOBAL_BAR_SCALE: u64 = 10_000;
 /// Active output rendering mode selected from `--quiet` and TTY detection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputMode {
-    /// Interactive terminal: `indicatif` `MultiProgress` (~10 FPS) on `stderr`.
+    /// Interactive terminal: `indicatif` `MultiProgress` (~10 FPS) and scrolling per-file status
+    /// on `stderr`.
     Tty,
-    /// Non-TTY pipe/redirect/CI: deterministic plain-text linear logs with zero ANSI escapes.
+    /// Non-TTY pipe/redirect/CI: deterministic linear per-file logs on `stderr` (zero ANSI by
+    /// default unless forced via `CLICOLOR_FORCE`).
     Linear,
     /// `--quiet`: suppress bars, linear logs, warnings, and summary (errors only).
     Quiet,
@@ -54,9 +57,33 @@ pub const fn detect_output_mode(quiet: bool, stderr_is_tty: bool) -> OutputMode 
     }
 }
 
-/// Returns `true` when ANSI color styling is permitted on a stream (`is_terminal && NO_COLOR` unset).
+/// Evaluates ANSI color eligibility from stream TTY state and standard environment variables:
+///
+/// 1. Non-empty `NO_COLOR` disables color and takes precedence (`https://no-color.org`).
+/// 2. Non-empty `CLICOLOR_FORCE` other than `"0"` forces color even on non-TTY streams.
+/// 3. Otherwise falls back to `stream_is_tty`.
+pub(crate) fn should_use_color_from_env(
+    stream_is_tty: bool,
+    no_color: Option<&OsStr>,
+    clicolor_force: Option<&OsStr>,
+) -> bool {
+    if no_color.is_some_and(|v| !v.is_empty()) {
+        return false;
+    }
+    if clicolor_force.is_some_and(|v| !v.is_empty() && v != "0") {
+        return true;
+    }
+    stream_is_tty
+}
+
+/// Returns `true` when ANSI color styling is permitted on a stream, following `NO_COLOR`
+/// (non-empty) and `CLICOLOR_FORCE` standards before falling back to `stream_is_tty`.
 pub fn should_use_color(stream_is_tty: bool) -> bool {
-    stream_is_tty && env::var_os("NO_COLOR").is_none()
+    should_use_color_from_env(
+        stream_is_tty,
+        env::var_os("NO_COLOR").as_deref(),
+        env::var_os("CLICOLOR_FORCE").as_deref(),
+    )
 }
 
 /// Computes the maximum number of active worker rows that fit safely below the global bar for
@@ -315,6 +342,8 @@ impl BatchReporter {
 
     fn handle_event(&mut self, event: &BatchEvent, elapsed: Duration) {
         self.telemetry.on_event(event, elapsed);
+        let indent = self.mode == OutputMode::Tty;
+        let use_color = self.use_color_stderr;
 
         match event {
             BatchEvent::Warning {
@@ -326,11 +355,7 @@ impl BatchReporter {
                 {
                     return;
                 }
-                let line = format_warning_line(
-                    Some(*id),
-                    message,
-                    self.use_color_stderr && self.mode == OutputMode::Tty,
-                );
+                let line = format_warning_line(Some(*id), message, use_color);
                 self.emit_stderr_line(&line);
             }
             BatchEvent::Warning {
@@ -340,11 +365,7 @@ impl BatchReporter {
                 if self.mode == OutputMode::Quiet {
                     return;
                 }
-                let line = format_warning_line(
-                    None,
-                    message,
-                    self.use_color_stderr && self.mode == OutputMode::Tty,
-                );
+                let line = format_warning_line(None, message, use_color);
                 self.emit_stderr_line(&line);
             }
             BatchEvent::JobCompleted {
@@ -355,12 +376,12 @@ impl BatchReporter {
                 if self.mode == OutputMode::Quiet {
                     return;
                 }
-                let use_color = self.mode == OutputMode::Tty && self.use_color_stderr;
                 let line = format_completed_line(
                     self.telemetry.job_meta(*job_id),
                     *job_id,
                     *elapsed_secs,
                     use_color,
+                    indent,
                 );
                 self.emit_log_line(&line);
             }
@@ -368,12 +389,12 @@ impl BatchReporter {
                 if self.mode == OutputMode::Quiet {
                     return;
                 }
-                let use_color = self.mode == OutputMode::Tty && self.use_color_stderr;
                 let line = format_skipped_line(
                     self.telemetry.job_meta(*job_id),
                     *job_id,
                     reason,
                     use_color,
+                    indent,
                 );
                 self.emit_log_line(&line);
             }
@@ -381,9 +402,13 @@ impl BatchReporter {
                 if self.mode == OutputMode::Quiet {
                     return;
                 }
-                let use_color = self.mode == OutputMode::Tty && self.use_color_stderr;
-                let line =
-                    format_failed_line(self.telemetry.job_meta(*job_id), *job_id, error, use_color);
+                let line = format_failed_line(
+                    self.telemetry.job_meta(*job_id),
+                    *job_id,
+                    error,
+                    use_color,
+                    indent,
+                );
                 self.emit_stderr_line(&line);
             }
             BatchEvent::BatchStarted { .. }
@@ -394,6 +419,9 @@ impl BatchReporter {
         }
     }
 
+    /// Emits per-file live completion/skip status lines to `stderr` in both `Tty` (scrolling above
+    /// progress bars) and `Linear` modes, keeping `stdout` clean for final batch summaries and
+    /// future `--events jsonl`.
     fn emit_log_line(&self, line: &str) {
         match self.mode {
             OutputMode::Tty => {
@@ -402,7 +430,7 @@ impl BatchReporter {
                 }
             }
             OutputMode::Linear => {
-                println!("{line}");
+                eprintln!("{line}");
             }
             OutputMode::Quiet => {}
         }
@@ -505,6 +533,7 @@ fn format_completed_line(
     job_id: u64,
     elapsed_secs: f64,
     use_color: bool,
+    indent: bool,
 ) -> String {
     let elapsed = format_elapsed_human(elapsed_secs);
     let (tag, is_copy, detail) = match meta {
@@ -519,15 +548,16 @@ fn format_completed_line(
         None => ("[OK]  ", false, format!("job {job_id} ({elapsed})")),
     };
 
+    let prefix = if indent { "  " } else { "" };
     if use_color {
         let styled_tag = if is_copy {
             tag.cyan().bold().to_string()
         } else {
             tag.green().bold().to_string()
         };
-        format!("  {styled_tag} {detail}")
+        format!("{prefix}{styled_tag} {detail}")
     } else {
-        format!("{tag} {detail}")
+        format!("{prefix}{tag} {detail}")
     }
 }
 
@@ -536,6 +566,7 @@ fn format_skipped_line(
     job_id: u64,
     reason: &str,
     use_color: bool,
+    indent: bool,
 ) -> String {
     let label = meta.map(|m| m.source_label.as_str()).unwrap_or("unknown");
     let detail = if meta.is_some() {
@@ -543,23 +574,31 @@ fn format_skipped_line(
     } else {
         format!("job {job_id} ({reason})")
     };
+    let prefix = if indent { "  " } else { "" };
     if use_color {
-        format!("  {} {detail}", "[SKIP]".yellow().bold())
+        format!("{prefix}{} {detail}", "[SKIP]".yellow().bold())
     } else {
-        format!("[SKIP] {detail}")
+        format!("{prefix}[SKIP] {detail}")
     }
 }
 
-fn format_failed_line(meta: Option<&JobMeta>, job_id: u64, error: &str, use_color: bool) -> String {
+fn format_failed_line(
+    meta: Option<&JobMeta>,
+    job_id: u64,
+    error: &str,
+    use_color: bool,
+    indent: bool,
+) -> String {
     let cause = clean_engine_error(error);
     let detail = match meta {
         Some(m) => format!("{}: {cause}", m.source_label),
         None => format!("job {job_id}: {cause}"),
     };
+    let prefix = if indent { "  " } else { "" };
     if use_color {
-        format!("  {} {detail}", "[FAIL]".red().bold())
+        format!("{prefix}{} {detail}", "[FAIL]".red().bold())
     } else {
-        format!("[FAIL] {detail}")
+        format!("{prefix}[FAIL] {detail}")
     }
 }
 

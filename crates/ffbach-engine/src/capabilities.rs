@@ -10,7 +10,9 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use ffbach_core::FileTimestamp;
 use serde::{Deserialize, Serialize};
@@ -18,8 +20,13 @@ use thiserror::Error;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
+use crate::lifecycle::{ChildTreeGuard, ProcessSupervisor, drain_pipe_capped};
+
 /// Schema version embedded in persisted cache entries to invalidate incompatible layouts.
 pub const CAPABILITY_CACHE_SCHEMA_VERSION: u32 = 1;
+
+/// Default timeout for `ffmpeg`/`ffprobe` capability and version query subprocesses.
+pub const DEFAULT_CAPABILITY_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Optional environment variable overriding the `ffmpeg` executable path.
 pub const FFMPEG_PATH_ENV: &str = "FFBACH_FFMPEG_PATH";
@@ -29,6 +36,8 @@ pub const FFPROBE_PATH_ENV: &str = "FFBACH_FFPROBE_PATH";
 
 const CACHE_DIR_NAME: &str = "ffbach";
 const CACHE_FILE_NAME: &str = "ffmpeg-capabilities.json";
+const MAX_QUERY_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_QUERY_STDERR_BYTES: usize = 256 * 1024;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -104,6 +113,8 @@ pub enum CapabilityError {
 pub struct FfmpegCapabilityCache {
     ffmpeg_binary: PathBuf,
     cache_path: PathBuf,
+    supervisor: Option<Arc<ProcessSupervisor>>,
+    query_timeout: Duration,
 }
 
 impl FfmpegCapabilityCache {
@@ -113,6 +124,8 @@ impl FfmpegCapabilityCache {
         Self {
             ffmpeg_binary: default_ffmpeg_binary(),
             cache_path: default_cache_path(),
+            supervisor: None,
+            query_timeout: DEFAULT_CAPABILITY_QUERY_TIMEOUT,
         }
     }
 
@@ -121,7 +134,22 @@ impl FfmpegCapabilityCache {
         Self {
             ffmpeg_binary: ffmpeg_binary.into(),
             cache_path: cache_path.into(),
+            supervisor: None,
+            query_timeout: DEFAULT_CAPABILITY_QUERY_TIMEOUT,
         }
+    }
+
+    /// Attaches a shared [`ProcessSupervisor`] so capability query subprocesses inherit OS-level
+    /// process-tree containment and active PID tracking.
+    pub fn with_process_supervisor(mut self, supervisor: Arc<ProcessSupervisor>) -> Self {
+        self.supervisor = Some(supervisor);
+        self
+    }
+
+    /// Overrides the per-query timeout applied to `ffmpeg` capability probe subprocesses.
+    pub fn with_query_timeout(mut self, timeout: Duration) -> Self {
+        self.query_timeout = timeout;
+        self
     }
 
     /// Returns the configured cache file path.
@@ -138,9 +166,9 @@ impl FfmpegCapabilityCache {
 
     /// Loads cached capabilities or probes `ffmpeg` while honoring cooperative cancellation.
     ///
-    /// If `cancel` fires while FFmpeg query subprocesses are running, child processes are
-    /// terminated immediately via `kill_on_drop(true)` and [`CapabilityError::Cancelled`] is
-    /// returned.
+    /// If `cancel` fires while FFmpeg query subprocesses are running, each child process tree
+    /// (Win32 Job Object / fallback tree on Windows, process group on Unix) is terminated and
+    /// reaped before returning [`CapabilityError::Cancelled`].
     pub async fn load_or_probe_cancellable(
         &self,
         cancel: CancellationToken,
@@ -174,11 +202,13 @@ impl FfmpegCapabilityCache {
             return Err(CapabilityError::Cancelled);
         }
 
-        let capabilities = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(CapabilityError::Cancelled),
-            res = probe_ffmpeg_capabilities(&fingerprint.absolute_path) => res?,
-        };
+        let capabilities = probe_ffmpeg_capabilities(
+            &fingerprint.absolute_path,
+            self.query_timeout,
+            self.supervisor.as_ref(),
+            cancel,
+        )
+        .await?;
 
         let entry = CapabilityCacheEntry {
             schema_version: CAPABILITY_CACHE_SCHEMA_VERSION,
@@ -438,11 +468,32 @@ fn write_cache_entry_atomic(
 
 async fn probe_ffmpeg_capabilities(
     ffmpeg_abs_path: &Path,
+    timeout: Duration,
+    supervisor: Option<&Arc<ProcessSupervisor>>,
+    cancel: CancellationToken,
 ) -> Result<FfmpegCapabilities, CapabilityError> {
     let (version_out, encoders_out, filters_out) = tokio::try_join!(
-        run_ffmpeg_query(ffmpeg_abs_path, &["-hide_banner", "-version"]),
-        run_ffmpeg_query(ffmpeg_abs_path, &["-hide_banner", "-encoders"]),
-        run_ffmpeg_query(ffmpeg_abs_path, &["-hide_banner", "-filters"]),
+        run_ffmpeg_query(
+            ffmpeg_abs_path,
+            &["-hide_banner", "-version"],
+            timeout,
+            supervisor,
+            cancel.clone(),
+        ),
+        run_ffmpeg_query(
+            ffmpeg_abs_path,
+            &["-hide_banner", "-encoders"],
+            timeout,
+            supervisor,
+            cancel.clone(),
+        ),
+        run_ffmpeg_query(
+            ffmpeg_abs_path,
+            &["-hide_banner", "-filters"],
+            timeout,
+            supervisor,
+            cancel,
+        ),
     )?;
 
     let (version, libsoxr) = parse_version_output(&version_out);
@@ -463,10 +514,17 @@ async fn probe_ffmpeg_capabilities(
 }
 
 pub(crate) async fn run_ffmpeg_query(
-    ffmpeg_abs_path: &Path,
+    binary_abs_path: &Path,
     args: &[&str],
+    timeout: Duration,
+    supervisor: Option<&Arc<ProcessSupervisor>>,
+    cancel: CancellationToken,
 ) -> Result<String, CapabilityError> {
-    let mut cmd = Command::new(ffmpeg_abs_path);
+    if cancel.is_cancelled() {
+        return Err(CapabilityError::Cancelled);
+    }
+
+    let mut cmd = Command::new(binary_abs_path);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -478,21 +536,96 @@ pub(crate) async fn run_ffmpeg_query(
         cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP);
     }
 
-    let child = cmd.spawn().map_err(|err| CapabilityError::ProbeFailed {
-        message: format!("failed to spawn {ffmpeg_abs_path:?} with {args:?}: {err}"),
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+
+    let pid_guard;
+    let mut child = cmd.spawn().map_err(|err| CapabilityError::ProbeFailed {
+        message: format!("failed to spawn {binary_abs_path:?} with {args:?}: {err}"),
     })?;
 
-    let output = child
-        .wait_with_output()
-        .await
-        .map_err(|err| CapabilityError::ProbeFailed {
-            message: format!("failed waiting for {ffmpeg_abs_path:?} with {args:?}: {err}"),
-        })?;
+    let mut child_tree_guard = match supervisor {
+        Some(sup) => sup
+            .supervise_child(&child)
+            .unwrap_or_else(|_| ChildTreeGuard::fallback_for_child(&child)),
+        None => ChildTreeGuard::supervise_or_fallback(&child),
+    };
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    pid_guard = supervisor.and_then(|sup| child.id().map(|pid| sup.track_child_pid(pid)));
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+
+    enum QueryWaitOutcome<T> {
+        Cancelled,
+        TimedOut,
+        Completed(T),
+    }
+
+    let wait_outcome = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => QueryWaitOutcome::Cancelled,
+        timed = tokio::time::timeout(timeout, async {
+            tokio::join!(
+                child.wait(),
+                drain_pipe_capped(&mut stdout_pipe, MAX_QUERY_STDOUT_BYTES),
+                drain_pipe_capped(&mut stderr_pipe, MAX_QUERY_STDERR_BYTES),
+            )
+        }) => match timed {
+            Ok(res) => QueryWaitOutcome::Completed(res),
+            Err(_) => QueryWaitOutcome::TimedOut,
+        },
+    };
+
+    let (status_res, stdout_bytes, stderr_bytes) = match wait_outcome {
+        QueryWaitOutcome::Cancelled => {
+            if let Some(tree) = child_tree_guard.take() {
+                tree.terminate_and_close();
+            }
+            let _ = child.kill().await;
+            drop(stdout_pipe);
+            drop(stderr_pipe);
+            drop(pid_guard);
+            return Err(CapabilityError::Cancelled);
+        }
+        QueryWaitOutcome::TimedOut => {
+            if let Some(tree) = child_tree_guard.take() {
+                tree.terminate_and_close();
+            }
+            let _ = child.kill().await;
+            drop(stdout_pipe);
+            drop(stderr_pipe);
+            drop(pid_guard);
+            return Err(CapabilityError::ProbeFailed {
+                message: format!(
+                    "{binary_abs_path:?} {args:?} timed out after {:.2}s",
+                    timeout.as_secs_f64()
+                ),
+            });
+        }
+        QueryWaitOutcome::Completed(triple) => {
+            if let Some(tree) = child_tree_guard.take() {
+                tree.disarm();
+            }
+            drop(pid_guard);
+            triple
+        }
+    };
+
+    let status = status_res.map_err(|err| CapabilityError::ProbeFailed {
+        message: format!("failed waiting for {binary_abs_path:?} with {args:?}: {err}"),
+    })?;
+
+    if cancel.is_cancelled() {
+        return Err(CapabilityError::Cancelled);
+    }
+
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
         let detail = if stderr.is_empty() {
-            format!("exit status {:?}", output.status.code())
+            format!("exit status {:?}", status.code())
         } else {
             stderr
         };
@@ -501,7 +634,7 @@ pub(crate) async fn run_ffmpeg_query(
         });
     }
 
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
 }
 
 pub(crate) fn parse_version_output(stdout: &str) -> (String, bool) {

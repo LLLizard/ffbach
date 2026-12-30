@@ -11,7 +11,6 @@ on:
       - "CHANGELOG.md"
       - "CONTRIBUTING.md"
       - "SECURITY.md"
-      - "assets/**"
   pull_request:
     branches:
       - main
@@ -53,6 +52,12 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Cache synthetic E2E fixtures
+        uses: actions/cache@v4
+        with:
+          path: target/ffbach-test-fixtures
+          key: ffbach-test-fixtures-${{ runner.os }}-e2e-v1-${{ hashFiles('crates/ffbach-testkit/src/lib.rs') }}
+
       - name: Install FFmpeg (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -93,7 +98,28 @@ jobs:
         run: cargo xtask check --ci
 
       - name: Build release binaries
-        run: cargo build --workspace --release
+        run: cargo build --release --locked --bin ffbach --bin ffbach-tune
+
+  msrv:
+    name: MSRV (1.89)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Rust MSRV toolchain (1.89.0)
+        uses: dtolnay/rust-toolchain@1.89.0
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv-1.89
+
+      - name: Verify workspace compiles on MSRV 1.89
+        run: cargo check --workspace --all-targets --locked
 
   security:
     name: Security & License Audit

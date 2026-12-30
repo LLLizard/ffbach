@@ -11,12 +11,15 @@ mod riff;
 use std::io::{Read, Seek, SeekFrom};
 
 use lofty::config::{ParseOptions, ParsingMode};
-use lofty::file::{AudioFile, FileType, TaggedFileExt};
+use lofty::file::{AudioFile, FileType, TaggedFile, TaggedFileExt};
 use lofty::flac::FlacFile;
+use lofty::iff::aiff::{AiffCompressionType, AiffFile};
 use lofty::mp4::{Mp4Codec, Mp4File};
+use lofty::mpeg::{Layer, MpegFile};
 use lofty::ogg::OggPictureStorage;
 use lofty::picture::{MimeType, Picture};
 use lofty::probe::Probe;
+use lofty::wavpack::WavPackFile;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -33,6 +36,15 @@ const EBML_MAGIC: [u8; 4] = [0x1A, 0x45, 0xDF, 0xA3];
 const ASF_HEADER_GUID: [u8; 16] = [
     0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62, 0xCE, 0x6C,
 ];
+
+/// WavPack block header flag indicating hybrid lossy compression.
+const WV_FLAG_HYBRID_COMPRESSION: u32 = 0x0000_0008;
+
+/// WavPack block header flag indicating 32-bit IEEE floating-point samples.
+const WV_FLAG_FLOAT_DATA: u32 = 0x0000_0080;
+
+/// WavPack block header flag indicating DSD audio.
+const WV_FLAG_DSD: u32 = 0x8000_0000;
 
 /// Extensions routed directly to `ffprobe` fallback rather than native probing.
 const FALLBACK_EXTENSIONS: &[&str] = &[
@@ -208,7 +220,8 @@ fn probe_mp4<R: Read + Seek>(
     })?;
 
     let props = mp4.properties();
-    let (codec, is_lossy) = match props.codec() {
+    let mp4_codec = *props.codec();
+    let (codec, is_lossy) = match mp4_codec {
         Mp4Codec::AAC => ("aac", true),
         Mp4Codec::ALAC => ("alac", false),
         Mp4Codec::FLAC => ("flac", false),
@@ -228,6 +241,18 @@ fn probe_mp4<R: Read + Seek>(
         return Err(ProbeParseError::IncompleteMetadata {
             reason: format!(
                 "MP4 missing audio parameters (sample_rate={sample_rate}, channels={channels})"
+            ),
+        });
+    }
+
+    // In ISO/IEC 14496-3 AudioSpecificConfig, `channelConfiguration` values >= 7 are layout enum
+    // codes rather than channel counts (e.g. 7 -> 8ch, 11 -> 7ch, 12 -> 8ch 7.1, 14 -> 8ch),
+    // which `lofty` 0.22 stores verbatim in `properties.channels()`. Fall back to `ffprobe` for
+    // `channels >= 7` so both channel count and layout are exact.
+    if mp4_codec == Mp4Codec::AAC && channels >= 7 {
+        return Err(ProbeParseError::IncompleteMetadata {
+            reason: format!(
+                "MP4 AAC channels={channels} is an ISO/IEC 14496-3 channelConfiguration code in lofty; requires ffprobe fallback"
             ),
         });
     }
@@ -259,7 +284,7 @@ fn probe_mp4<R: Read + Seek>(
         container: "mp4".to_string(),
         sample_rate,
         channels,
-        channel_layout: default_channel_layout(channels).map(ToOwned::to_owned),
+        channel_layout: mp4_default_channel_layout(mp4_codec, channels).map(ToOwned::to_owned),
         sample_format,
         bitrate_bps,
         duration_secs,
@@ -316,7 +341,7 @@ fn probe_flac<R: Read + Seek>(
         .filter(|&mask| mask != 0);
     let channel_layout = match explicit_mask {
         Some(mask) => channel_layout_from_wav_mask(mask),
-        None => flac_default_channel_layout(channels),
+        None => vorbis_default_channel_layout(channels),
     }
     .map(ToOwned::to_owned);
 
@@ -332,6 +357,235 @@ fn probe_flac<R: Read + Seek>(
         channels,
         channel_layout,
         sample_format: Some(SampleFormat::Int(bit_depth)),
+        bitrate_bps,
+        duration_secs,
+        file_size_bytes,
+        has_video_track: false,
+        cover_art,
+        mp4_faststart: None,
+        probe_source: ProbeSource::Native,
+    })
+}
+
+fn probe_mpeg<R: Read + Seek>(
+    reader: &mut R,
+    file_size_bytes: u64,
+) -> Result<AudioProbe, ProbeParseError> {
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(ProbeParseError::from_io)?;
+    let mpeg = MpegFile::read_from(reader, relaxed_parse_options()).map_err(|err| {
+        ProbeParseError::InvalidHeader {
+            reason: format!("lofty MPEG parse failed: {err}"),
+        }
+    })?;
+
+    let props = *mpeg.properties();
+    let sample_rate = props.sample_rate();
+    let channels = u16::from(props.channels());
+    if sample_rate == 0 || channels == 0 {
+        return Err(ProbeParseError::IncompleteMetadata {
+            reason: format!(
+                "MPEG missing audio parameters (sample_rate={sample_rate}, channels={channels})"
+            ),
+        });
+    }
+
+    let codec = match props.layer() {
+        Layer::Layer1 => "mp1",
+        Layer::Layer2 => "mp2",
+        Layer::Layer3 => "mp3",
+    };
+
+    let bitrate_bps = nonzero_kbps_to_bps(props.audio_bitrate())
+        .or_else(|| nonzero_kbps_to_bps(props.overall_bitrate()));
+    let duration_secs = duration_to_option(props.duration());
+    let tagged: TaggedFile = mpeg.into();
+    let cover_art = extract_cover_from_tags(tagged.tags(), Some(1));
+
+    Ok(AudioProbe {
+        codec: codec.to_string(),
+        is_lossy: true,
+        container: "mp3".to_string(),
+        sample_rate,
+        channels,
+        channel_layout: default_channel_layout(channels).map(ToOwned::to_owned),
+        sample_format: None,
+        bitrate_bps,
+        duration_secs,
+        file_size_bytes,
+        has_video_track: false,
+        cover_art,
+        mp4_faststart: None,
+        probe_source: ProbeSource::Native,
+    })
+}
+
+fn probe_aiff<R: Read + Seek>(
+    reader: &mut R,
+    file_size_bytes: u64,
+) -> Result<AudioProbe, ProbeParseError> {
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(ProbeParseError::from_io)?;
+    let aiff = AiffFile::read_from(reader, relaxed_parse_options()).map_err(|err| {
+        ProbeParseError::InvalidHeader {
+            reason: format!("lofty AIFF parse failed: {err}"),
+        }
+    })?;
+
+    let props = aiff.properties().clone();
+    let sample_rate = props.sample_rate();
+    let channels = props.channels();
+    if sample_rate == 0 || channels == 0 {
+        return Err(ProbeParseError::IncompleteMetadata {
+            reason: format!(
+                "AIFF missing audio parameters (sample_rate={sample_rate}, channels={channels})"
+            ),
+        });
+    }
+
+    // Multichannel AIFF stores channel layouts in an optional Apple CoreAudio `CHAN` chunk
+    // (often `5.1(side)` or custom 8ch layouts that `libopus -mapping_family 1` rejects), which
+    // `lofty` does not parse. Fall back to `ffprobe` for `>2ch` AIFF to read exact layouts.
+    if channels > 2 {
+        return Err(ProbeParseError::IncompleteMetadata {
+            reason: format!(
+                "multichannel AIFF ({channels}ch) requires ffprobe fallback for CoreAudio CHAN layout"
+            ),
+        });
+    }
+
+    let sample_size = props.sample_size();
+    let (codec, sample_format) = match props.compression_type() {
+        None | Some(AiffCompressionType::None) => match sample_size {
+            8 => ("pcm_s8", SampleFormat::Int(8)),
+            16 => ("pcm_s16be", SampleFormat::Int(16)),
+            24 => ("pcm_s24be", SampleFormat::Int(24)),
+            32 => ("pcm_s32be", SampleFormat::Int(32)),
+            other => {
+                return Err(ProbeParseError::UnsupportedFormat {
+                    reason: format!("unsupported AIFF PCM bit depth: {other}"),
+                });
+            }
+        },
+        Some(AiffCompressionType::sowt) => match sample_size {
+            8 => ("pcm_s8", SampleFormat::Int(8)),
+            16 => ("pcm_s16le", SampleFormat::Int(16)),
+            24 => ("pcm_s24le", SampleFormat::Int(24)),
+            32 => ("pcm_s32le", SampleFormat::Int(32)),
+            other => {
+                return Err(ProbeParseError::UnsupportedFormat {
+                    reason: format!("unsupported AIFF-C sowt bit depth: {other}"),
+                });
+            }
+        },
+        Some(AiffCompressionType::fl32 | AiffCompressionType::FL32) => {
+            ("pcm_f32be", SampleFormat::Float(32))
+        }
+        Some(AiffCompressionType::fl64) => ("pcm_f64be", SampleFormat::Float(64)),
+        Some(other) => {
+            return Err(ProbeParseError::UnsupportedFormat {
+                reason: format!("AIFF-C compression '{other:?}' requires ffprobe fallback"),
+            });
+        }
+    };
+
+    let bitrate_bps = nonzero_kbps_to_bps(props.audio_bitrate())
+        .or_else(|| nonzero_kbps_to_bps(props.overall_bitrate()));
+    let duration_secs = duration_to_option(props.duration());
+    let tagged: TaggedFile = aiff.into();
+    let cover_art = extract_cover_from_tags(tagged.tags(), None);
+
+    Ok(AudioProbe {
+        codec: codec.to_string(),
+        is_lossy: false,
+        container: "aiff".to_string(),
+        sample_rate,
+        channels,
+        channel_layout: default_channel_layout(channels).map(ToOwned::to_owned),
+        sample_format: Some(sample_format),
+        bitrate_bps,
+        duration_secs,
+        file_size_bytes,
+        has_video_track: false,
+        cover_art,
+        mp4_faststart: None,
+        probe_source: ProbeSource::Native,
+    })
+}
+
+fn probe_wavpack<R: Read + Seek>(
+    reader: &mut R,
+    file_size_bytes: u64,
+) -> Result<AudioProbe, ProbeParseError> {
+    let header_flags = peek_wavpack_header_flags(reader)?;
+    if header_flags.is_some_and(|flags| flags & WV_FLAG_DSD != 0) {
+        return Err(ProbeParseError::UnsupportedFormat {
+            reason: "DSD WavPack stream requires ffprobe fallback".to_string(),
+        });
+    }
+
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(ProbeParseError::from_io)?;
+    let wv = WavPackFile::read_from(reader, relaxed_parse_options()).map_err(|err| {
+        ProbeParseError::InvalidHeader {
+            reason: format!("lofty WavPack parse failed: {err}"),
+        }
+    })?;
+
+    let props = *wv.properties();
+    let sample_rate = props.sample_rate();
+    let channels = props.channels();
+    if sample_rate == 0 || channels == 0 {
+        return Err(ProbeParseError::IncompleteMetadata {
+            reason: format!(
+                "WavPack missing audio parameters (sample_rate={sample_rate}, channels={channels})"
+            ),
+        });
+    }
+
+    let is_hybrid_lossy = !props.is_lossless()
+        || header_flags.is_some_and(|flags| flags & WV_FLAG_HYBRID_COMPRESSION != 0);
+    let is_float = header_flags.is_some_and(|flags| flags & WV_FLAG_FLOAT_DATA != 0);
+
+    let sample_format = if is_hybrid_lossy {
+        None
+    } else if is_float {
+        Some(SampleFormat::Float(32))
+    } else {
+        let bit_depth = props.bit_depth();
+        if bit_depth == 0 {
+            return Err(ProbeParseError::IncompleteMetadata {
+                reason: "lossless WavPack missing bit depth".to_string(),
+            });
+        }
+        Some(SampleFormat::Int(bit_depth))
+    };
+
+    let mask_bits = props.channel_mask().bits();
+    let channel_layout = if mask_bits != 0 {
+        channel_layout_from_wav_mask(mask_bits)
+    } else {
+        wavpack_default_channel_layout(channels)
+    }
+    .map(ToOwned::to_owned);
+
+    let bitrate_bps = nonzero_kbps_to_bps(props.audio_bitrate())
+        .or_else(|| nonzero_kbps_to_bps(props.overall_bitrate()));
+    let duration_secs = duration_to_option(props.duration());
+    let tagged: TaggedFile = wv.into();
+    let cover_art = extract_cover_from_tags(tagged.tags(), None);
+
+    Ok(AudioProbe {
+        codec: "wavpack".to_string(),
+        is_lossy: is_hybrid_lossy,
+        container: "wv".to_string(),
+        sample_rate,
+        channels,
+        channel_layout,
+        sample_format,
         bitrate_bps,
         duration_secs,
         file_size_bytes,
@@ -365,6 +619,9 @@ fn probe_generic_lofty<R: Read + Seek>(
         FileType::Wav => return probe_riff_wav(reader, file_size_bytes),
         FileType::Mp4 => return probe_mp4(reader, file_size_bytes),
         FileType::Flac => return probe_flac(reader, file_size_bytes),
+        FileType::Mpeg => return probe_mpeg(reader, file_size_bytes),
+        FileType::Aiff => return probe_aiff(reader, file_size_bytes),
+        FileType::WavPack => return probe_wavpack(reader, file_size_bytes),
         FileType::Aac | FileType::Mpc => {
             return Err(ProbeParseError::UnsupportedFormat {
                 reason: format!("{file_type:?} requires ffprobe fallback"),
@@ -373,21 +630,40 @@ fn probe_generic_lofty<R: Read + Seek>(
         _ => {}
     }
 
-    let tagged = probe.read().map_err(|err| ProbeParseError::InvalidHeader {
-        reason: format!("lofty parse failed for {file_type:?}: {err}"),
-    })?;
+    // Peek RFC 7845 `OpusHead` before invoking `lofty` so >8ch Opus streams (where `lofty` 0.22
+    // panics on `ChannelMask::from_opus_channels`) fall back safely and `mapping_family == 255`
+    // streams keep `channel_layout = None`.
+    let opus_head = if file_type == FileType::Opus {
+        let head = peek_opus_head(reader)?;
+        if let Some((opus_ch, _)) = head
+            && (opus_ch == 0 || opus_ch > 8)
+        {
+            return Err(ProbeParseError::UnsupportedFormat {
+                reason: format!(
+                    "Ogg Opus stream with {opus_ch} channels requires ffprobe fallback"
+                ),
+            });
+        }
+        reader
+            .seek(SeekFrom::Start(0))
+            .map_err(ProbeParseError::from_io)?;
+        head
+    } else {
+        None
+    };
+
+    let tagged = Probe::with_file_type(&mut *reader, file_type)
+        .options(relaxed_parse_options())
+        .read()
+        .map_err(|err| ProbeParseError::InvalidHeader {
+            reason: format!("lofty parse failed for {file_type:?}: {err}"),
+        })?;
 
     let props = tagged.properties();
     let channels = props.channels().map(u16::from).unwrap_or(0);
     let bit_depth = props.bit_depth().filter(|&b| b > 0);
 
     let (codec, container, is_lossy, sample_rate) = match file_type {
-        FileType::Mpeg => (
-            "mp3".to_string(),
-            "mp3".to_string(),
-            true,
-            props.sample_rate().unwrap_or(0),
-        ),
         FileType::Opus => (
             "opus".to_string(),
             "ogg".to_string(),
@@ -405,31 +681,6 @@ fn probe_generic_lofty<R: Read + Seek>(
             "speex".to_string(),
             "ogg".to_string(),
             true,
-            props.sample_rate().unwrap_or(0),
-        ),
-        FileType::Aiff => {
-            let pcm_codec = match bit_depth {
-                Some(8) => "pcm_s8",
-                Some(16) => "pcm_s16be",
-                Some(24) => "pcm_s24be",
-                Some(32) => "pcm_s32be",
-                _ => {
-                    return Err(ProbeParseError::UnsupportedFormat {
-                        reason: format!("unsupported AIFF bit depth: {bit_depth:?}"),
-                    });
-                }
-            };
-            (
-                pcm_codec.to_string(),
-                "aiff".to_string(),
-                false,
-                props.sample_rate().unwrap_or(0),
-            )
-        }
-        FileType::WavPack => (
-            "wavpack".to_string(),
-            "wv".to_string(),
-            false,
             props.sample_rate().unwrap_or(0),
         ),
         FileType::Ape => (
@@ -456,8 +707,23 @@ fn probe_generic_lofty<R: Read + Seek>(
     let sample_format = if is_lossy {
         None
     } else {
-        bit_depth.map(SampleFormat::Int)
+        let Some(bits) = bit_depth else {
+            return Err(ProbeParseError::IncompleteMetadata {
+                reason: format!("lossless {file_type:?} missing bit depth"),
+            });
+        };
+        Some(SampleFormat::Int(bits))
     };
+
+    let channel_layout = match file_type {
+        FileType::Opus => match opus_head {
+            Some((_, mf)) if mf != 0 && mf != 1 => None,
+            _ => vorbis_default_channel_layout(channels),
+        },
+        FileType::Vorbis => vorbis_default_channel_layout(channels),
+        _ => default_channel_layout(channels),
+    }
+    .map(ToOwned::to_owned);
 
     let bitrate_bps = props
         .audio_bitrate()
@@ -465,8 +731,7 @@ fn probe_generic_lofty<R: Read + Seek>(
         .or_else(|| props.overall_bitrate().and_then(nonzero_kbps_to_bps));
 
     let duration_secs = duration_to_option(props.duration());
-    let cover_stream_index = matches!(file_type, FileType::Mpeg).then_some(1);
-    let cover_art = extract_cover_from_tags(tagged.tags(), cover_stream_index);
+    let cover_art = extract_cover_from_tags(tagged.tags(), None);
 
     Ok(AudioProbe {
         codec,
@@ -474,7 +739,7 @@ fn probe_generic_lofty<R: Read + Seek>(
         container,
         sample_rate,
         channels,
-        channel_layout: default_channel_layout(channels).map(ToOwned::to_owned),
+        channel_layout,
         sample_format,
         bitrate_bps,
         duration_secs,
@@ -531,8 +796,42 @@ fn parse_channel_mask(raw: &str) -> Option<u32> {
     }
 }
 
-fn flac_default_channel_layout(channels: u16) -> Option<&'static str> {
-    // RFC 9639 standard FLAC channel assignments for 1..=8 channels.
+fn peek_wavpack_header_flags<R: Read + Seek>(
+    reader: &mut R,
+) -> Result<Option<u32>, ProbeParseError> {
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(ProbeParseError::from_io)?;
+    let mut hdr = [0u8; 32];
+    let n = read_prefix(reader, &mut hdr)?;
+    if n < 28 || &hdr[0..4] != b"wvpk" {
+        return Ok(None);
+    }
+    Ok(Some(u32::from_le_bytes([
+        hdr[24], hdr[25], hdr[26], hdr[27],
+    ])))
+}
+
+/// Peeks `(channels, channel_mapping_family)` from the first Ogg page's `OpusHead` packet.
+fn peek_opus_head<R: Read + Seek>(reader: &mut R) -> Result<Option<(u8, u8)>, ProbeParseError> {
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(ProbeParseError::from_io)?;
+    let mut buf = [0u8; 320];
+    let n = read_prefix(reader, &mut buf)?;
+    if n < 28 || &buf[0..4] != b"OggS" {
+        return Ok(None);
+    }
+    let page_segments = usize::from(buf[26]);
+    let head_offset = 27 + page_segments;
+    if n < head_offset + 19 || &buf[head_offset..head_offset + 8] != b"OpusHead" {
+        return Ok(None);
+    }
+    Ok(Some((buf[head_offset + 9], buf[head_offset + 18])))
+}
+
+fn vorbis_default_channel_layout(channels: u16) -> Option<&'static str> {
+    // Standard RFC 9639 (FLAC), Vorbis I, and RFC 7845 (Opus family 1) layouts for 1..=8 channels.
     match channels {
         1 => Some("mono"),
         2 => Some("stereo"),
@@ -541,6 +840,42 @@ fn flac_default_channel_layout(channels: u16) -> Option<&'static str> {
         5 => Some("5.0"),
         6 => Some("5.1"),
         7 => Some("6.1"),
+        8 => Some("7.1"),
+        _ => None,
+    }
+}
+
+fn mp4_default_channel_layout(codec: Mp4Codec, channels: u16) -> Option<&'static str> {
+    match codec {
+        Mp4Codec::FLAC => vorbis_default_channel_layout(channels),
+        Mp4Codec::AAC => match channels {
+            1 => Some("mono"),
+            2 => Some("stereo"),
+            3 => Some("3.0"),
+            5 => Some("5.0"),
+            6 => Some("5.1"),
+            8 => Some("7.1"),
+            _ => None,
+        },
+        Mp4Codec::ALAC => match channels {
+            1 => Some("mono"),
+            2 => Some("stereo"),
+            3 => Some("3.0"),
+            4 => Some("4.0"),
+            5 => Some("5.0"),
+            6 => Some("5.1"),
+            7 => Some("6.1(back)"),
+            _ => None,
+        },
+        _ => default_channel_layout(channels),
+    }
+}
+
+fn wavpack_default_channel_layout(channels: u16) -> Option<&'static str> {
+    match channels {
+        1 => Some("mono"),
+        2 => Some("stereo"),
+        6 => Some("5.1"),
         8 => Some("7.1"),
         _ => None,
     }
@@ -715,9 +1050,232 @@ mod tests {
         assert_eq!(sniff_image_codec(b"BM\x00\x00"), Some("bmp"));
         assert_eq!(sniff_image_codec(b"unknown"), None);
 
-        assert_eq!(flac_default_channel_layout(6), Some("5.1"));
-        assert_eq!(flac_default_channel_layout(4), Some("quad"));
+        assert_eq!(vorbis_default_channel_layout(6), Some("5.1"));
+        assert_eq!(vorbis_default_channel_layout(4), Some("quad"));
+        assert_eq!(vorbis_default_channel_layout(8), Some("7.1"));
         assert_eq!(parse_channel_mask("0x060F"), Some(0x060F));
         assert_eq!(parse_channel_mask("63"), Some(0x003F));
+    }
+
+    fn build_mpeg_frames(layer_bits: u8, frame_len: usize) -> Vec<u8> {
+        // MPEG1 (0b11), layer_bits (01=L3, 10=L2, 11=L1), no CRC (1), bitrate_idx=9,
+        // sample_rate_idx=1 (48 kHz), padding=0, stereo (0b00).
+        let header: u32 = (0x7FF << 21)
+            | (0b11 << 19)
+            | (u32::from(layer_bits) << 17)
+            | (1 << 16)
+            | (9 << 12)
+            | (1 << 10);
+        let hdr_bytes = header.to_be_bytes();
+        let mut out = Vec::with_capacity(frame_len * 2);
+        for _ in 0..2 {
+            out.extend_from_slice(&hdr_bytes);
+            out.resize(out.len() + frame_len - 4, 0);
+        }
+        out
+    }
+
+    fn build_aiff_bytes(
+        form_type: &[u8; 4],
+        channels: u16,
+        sample_size: u16,
+        compression: Option<&[u8; 4]>,
+    ) -> Vec<u8> {
+        // 48000 Hz in 80-bit IEEE 754 extended big-endian.
+        const RATE_48K_EXT80: [u8; 10] = [0x40, 0x0E, 0xBB, 0x80, 0, 0, 0, 0, 0, 0];
+
+        let mut comm = Vec::new();
+        comm.extend_from_slice(&channels.to_be_bytes());
+        comm.extend_from_slice(&48_000u32.to_be_bytes());
+        comm.extend_from_slice(&sample_size.to_be_bytes());
+        comm.extend_from_slice(&RATE_48K_EXT80);
+        if let Some(comp) = compression {
+            comm.extend_from_slice(comp);
+            comm.push(0); // empty pascal string
+        }
+
+        let ssnd_payload = vec![0u8; 24];
+
+        let mut body = Vec::new();
+        body.extend_from_slice(form_type);
+        body.extend_from_slice(b"COMM");
+        body.extend_from_slice(&(comm.len() as u32).to_be_bytes());
+        body.extend_from_slice(&comm);
+        if comm.len() % 2 == 1 {
+            body.push(0);
+        }
+        body.extend_from_slice(b"SSND");
+        body.extend_from_slice(&(ssnd_payload.len() as u32).to_be_bytes());
+        body.extend_from_slice(&ssnd_payload);
+
+        let mut out = Vec::with_capacity(8 + body.len());
+        out.extend_from_slice(b"FORM");
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn build_wavpack_block(flags: u32, meta_payload: &[u8]) -> Vec<u8> {
+        let block_size = (24 + meta_payload.len()) as u32;
+        let mut out = Vec::with_capacity(32 + meta_payload.len());
+        out.extend_from_slice(b"wvpk");
+        out.extend_from_slice(&block_size.to_le_bytes());
+        out.extend_from_slice(&0x0410u16.to_le_bytes()); // version
+        out.extend_from_slice(&[0, 0]); // track/sub
+        out.extend_from_slice(&48_000u32.to_le_bytes()); // total_samples
+        out.extend_from_slice(&0u32.to_le_bytes()); // block_index
+        out.extend_from_slice(&48_000u32.to_le_bytes()); // block_samples
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // crc
+        out.extend_from_slice(meta_payload);
+        out
+    }
+
+    fn build_ogg_opus_head_page(channels: u8, mapping_family: u8) -> Vec<u8> {
+        let mut packet = Vec::new();
+        packet.extend_from_slice(b"OpusHead");
+        packet.push(1); // version
+        packet.push(channels);
+        packet.extend_from_slice(&312u16.to_le_bytes()); // pre_skip
+        packet.extend_from_slice(&48_000u32.to_le_bytes()); // input_sample_rate
+        packet.extend_from_slice(&0u16.to_le_bytes()); // output_gain
+        packet.push(mapping_family);
+        if mapping_family != 0 {
+            packet.push(channels); // stream_count
+            packet.push(0); // coupled_count
+            for i in 0..channels {
+                packet.push(i);
+            }
+        }
+
+        let mut page = Vec::new();
+        page.extend_from_slice(b"OggS");
+        page.push(0); // version
+        page.push(0x02); // BOS
+        page.extend_from_slice(&0u64.to_le_bytes()); // granule
+        page.extend_from_slice(&1u32.to_le_bytes()); // serial
+        page.extend_from_slice(&0u32.to_le_bytes()); // seq
+        page.extend_from_slice(&0u32.to_le_bytes()); // crc
+        page.push(1); // 1 segment
+        page.push(packet.len() as u8);
+        page.extend_from_slice(&packet);
+        page
+    }
+
+    #[test]
+    fn native_probe_hardens_mpeg_layers_aifc_wavpack_and_channel_layouts() {
+        // 1. MPEG Layer 1 / 2 / 3 must map to mp1 / mp2 / mp3 rather than always "mp3".
+        let mp1 = build_mpeg_frames(0b11, 288);
+        let p_mp1 = probe_native(&mut Cursor::new(&mp1), Some("mp1")).unwrap();
+        assert_eq!(p_mp1.codec, "mp1");
+        assert!(p_mp1.is_lossy);
+        assert_eq!(p_mp1.sample_rate, 48_000);
+
+        let mp2 = build_mpeg_frames(0b10, 480);
+        let p_mp2 = probe_native(&mut Cursor::new(&mp2), Some("mp2")).unwrap();
+        assert_eq!(p_mp2.codec, "mp2");
+        assert!(p_mp2.is_lossy);
+        assert_eq!(p_mp2.sample_rate, 48_000);
+
+        let mp3 = build_mpeg_frames(0b01, 384);
+        let p_mp3 = probe_native(&mut Cursor::new(&mp3), Some("mp3")).unwrap();
+        assert_eq!(p_mp3.codec, "mp3");
+        assert!(p_mp3.is_lossy);
+
+        // 2. AIFF-C compression detection (NONE, sowt, fl32, fl64 native; alaw/ACE2 & >2ch fallback).
+        let aifc_none = build_aiff_bytes(b"AIFC", 2, 24, Some(b"NONE"));
+        let p_none = probe_native(&mut Cursor::new(&aifc_none), Some("aifc")).unwrap();
+        assert_eq!(p_none.codec, "pcm_s24be");
+        assert_eq!(p_none.sample_format, Some(SampleFormat::Int(24)));
+
+        let aifc_sowt = build_aiff_bytes(b"AIFC", 2, 16, Some(b"sowt"));
+        let p_sowt = probe_native(&mut Cursor::new(&aifc_sowt), Some("aifc")).unwrap();
+        assert_eq!(p_sowt.codec, "pcm_s16le");
+        assert_eq!(p_sowt.sample_format, Some(SampleFormat::Int(16)));
+
+        let aifc_fl32 = build_aiff_bytes(b"AIFC", 2, 32, Some(b"fl32"));
+        let p_fl32 = probe_native(&mut Cursor::new(&aifc_fl32), Some("aifc")).unwrap();
+        assert_eq!(p_fl32.codec, "pcm_f32be");
+        assert_eq!(p_fl32.sample_format, Some(SampleFormat::Float(32)));
+
+        let aifc_fl64 = build_aiff_bytes(b"AIFC", 2, 64, Some(b"fl64"));
+        let p_fl64 = probe_native(&mut Cursor::new(&aifc_fl64), Some("aifc")).unwrap();
+        assert_eq!(p_fl64.codec, "pcm_f64be");
+        assert_eq!(p_fl64.sample_format, Some(SampleFormat::Float(64)));
+
+        for compressed in [b"alaw", b"ACE2"] {
+            let aifc_comp = build_aiff_bytes(b"AIFC", 2, 16, Some(compressed));
+            assert!(matches!(
+                probe_native(&mut Cursor::new(&aifc_comp), Some("aifc")).unwrap_err(),
+                ProbeParseError::UnsupportedFormat { .. }
+            ));
+        }
+
+        let aiff_51 = build_aiff_bytes(b"AIFF", 6, 16, None);
+        assert!(matches!(
+            probe_native(&mut Cursor::new(&aiff_51), Some("aiff")).unwrap_err(),
+            ProbeParseError::IncompleteMetadata { .. }
+        ));
+
+        // 3. WavPack: lossless int, hybrid lossy, 32-bit IEEE float, and DSD fallback.
+        const WV_BASE_48K: u32 = 0x800 | 0x1000 | (10 << 23); // initial + final + 48 kHz
+        let wv_24b = build_wavpack_block(WV_BASE_48K | 2, &[]);
+        let p_wv24 = probe_native(&mut Cursor::new(&wv_24b), Some("wv")).unwrap();
+        assert_eq!(p_wv24.codec, "wavpack");
+        assert!(!p_wv24.is_lossy);
+        assert_eq!(p_wv24.sample_format, Some(SampleFormat::Int(24)));
+        assert_eq!(p_wv24.channel_layout.as_deref(), Some("stereo"));
+
+        let wv_hybrid = build_wavpack_block(WV_BASE_48K | 1 | WV_FLAG_HYBRID_COMPRESSION, &[]);
+        let p_hybrid = probe_native(&mut Cursor::new(&wv_hybrid), Some("wv")).unwrap();
+        assert!(p_hybrid.is_lossy);
+        assert_eq!(p_hybrid.sample_format, None);
+
+        let wv_float = build_wavpack_block(WV_BASE_48K | 3 | WV_FLAG_FLOAT_DATA, &[]);
+        let p_wv_f32 = probe_native(&mut Cursor::new(&wv_float), Some("wv")).unwrap();
+        assert!(!p_wv_f32.is_lossy);
+        assert_eq!(p_wv_f32.sample_format, Some(SampleFormat::Float(32)));
+
+        let wv_dsd = build_wavpack_block(WV_BASE_48K | WV_FLAG_DSD, &[]);
+        assert!(matches!(
+            probe_native(&mut Cursor::new(&wv_dsd), Some("wv")).unwrap_err(),
+            ProbeParseError::UnsupportedFormat { .. }
+        ));
+
+        // 4. OpusHead guard: >8ch falls back cleanly without panicking in lofty; mapping_family
+        //    is extracted accurately.
+        let opus_9ch = build_ogg_opus_head_page(9, 255);
+        assert_eq!(
+            peek_opus_head(&mut Cursor::new(&opus_9ch)).unwrap(),
+            Some((9, 255))
+        );
+        assert!(matches!(
+            probe_native(&mut Cursor::new(&opus_9ch), Some("opus")).unwrap_err(),
+            ProbeParseError::UnsupportedFormat { .. }
+        ));
+
+        let opus_51_mf1 = build_ogg_opus_head_page(6, 1);
+        assert_eq!(
+            peek_opus_head(&mut Cursor::new(&opus_51_mf1)).unwrap(),
+            Some((6, 1))
+        );
+
+        let opus_51_mf255 = build_ogg_opus_head_page(6, 255);
+        assert_eq!(
+            peek_opus_head(&mut Cursor::new(&opus_51_mf255)).unwrap(),
+            Some((6, 255))
+        );
+
+        // 5. MP4 / WavPack / Vorbis 5.1 & 7.1 channel_layout defaults for Opus mapping_family.
+        assert_eq!(mp4_default_channel_layout(Mp4Codec::AAC, 6), Some("5.1"));
+        assert_eq!(mp4_default_channel_layout(Mp4Codec::AAC, 8), Some("7.1"));
+        assert_eq!(mp4_default_channel_layout(Mp4Codec::ALAC, 6), Some("5.1"));
+        assert_eq!(
+            mp4_default_channel_layout(Mp4Codec::ALAC, 7),
+            Some("6.1(back)")
+        );
+        assert_eq!(mp4_default_channel_layout(Mp4Codec::FLAC, 8), Some("7.1"));
+        assert_eq!(wavpack_default_channel_layout(6), Some("5.1"));
+        assert_eq!(wavpack_default_channel_layout(8), Some("7.1"));
     }
 }

@@ -8,6 +8,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -18,7 +19,7 @@ use ffbach_core::{
     SignalMetrics, build_deep_audit_filtergraph, parse_deep_audit_stderr,
 };
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -41,6 +42,61 @@ const MAX_SILENCEDETECT_LINES: usize = 16_384;
 const MAX_DIAGNOSTIC_LINES: usize = 256;
 /// Maximum bytes accepted from a single stderr line to prevent pathological single-line OOM.
 const MAX_SINGLE_LINE_BYTES: usize = 16 * 1024;
+/// Upper bound on total `measurements` bytes retained per audited file (remaining bytes are still
+/// drained to EOF so `ffmpeg` never blocks on a full OS pipe buffer).
+const MAX_MEASUREMENT_BYTES: usize = 2 * 1024 * 1024;
+/// Reserved portion of [`MAX_MEASUREMENT_BYTES`] dedicated to end-of-stream summary blocks
+/// (`loudnorm` JSON and `astats`) so high-volume `silencedetect` output cannot starve them.
+const MAX_SUMMARY_MEASUREMENT_BYTES: usize = 256 * 1024;
+/// Maximum bytes retained for `silencedetect` lines (derived so total measurements never exceed
+/// [`MAX_MEASUREMENT_BYTES`]).
+const MAX_SILENCEDETECT_BYTES: usize = MAX_MEASUREMENT_BYTES - MAX_SUMMARY_MEASUREMENT_BYTES;
+
+/// Diagnostic message emitted by deep-audit workers when [`AuditOptions::debug`] is enabled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditDebugLog {
+    pub endpoint: IoEndpoint,
+    pub message: String,
+}
+
+/// Callback sink receiving [`AuditDebugLog`] records emitted by [`audit_endpoints_with_hooks`].
+pub type AuditDebugSink = Arc<dyn Fn(AuditDebugLog) + Send + Sync>;
+
+/// Optional runtime hooks passed to [`audit_endpoints_with_hooks`].
+#[derive(Default, Clone)]
+pub struct AuditHooks {
+    pub progress_tx: Option<mpsc::Sender<AuditProgress>>,
+    pub debug_sink: Option<AuditDebugSink>,
+}
+
+impl fmt::Debug for AuditHooks {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuditHooks")
+            .field("has_progress_tx", &self.progress_tx.is_some())
+            .field("has_debug_sink", &self.debug_sink.is_some())
+            .finish()
+    }
+}
+
+impl AuditHooks {
+    /// Creates empty [`AuditHooks`] with neither progress nor debug hooks attached.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Attaches an [`AuditProgress`] channel sender.
+    pub fn with_progress_tx(mut self, progress_tx: mpsc::Sender<AuditProgress>) -> Self {
+        self.progress_tx = Some(progress_tx);
+        self
+    }
+
+    /// Attaches an [`AuditDebugSink`] receiving FFmpeg commands and stderr diagnostics when
+    /// [`AuditOptions::debug`] is enabled.
+    pub fn with_debug_sink(mut self, debug_sink: AuditDebugSink) -> Self {
+        self.debug_sink = Some(debug_sink);
+        self
+    }
+}
 
 /// Options controlling [`audit_endpoints`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -165,10 +221,62 @@ fn is_silencedetect_log_line(stripped: &str) -> bool {
 }
 
 struct CapturedAuditStderr {
-    /// Measurement lines (`astats`, `loudnorm` + JSON, bounded `silencedetect`).
+    /// Measurement lines (`silencedetect`, `loudnorm` + JSON, `astats`), strictly bounded to
+    /// [`MAX_MEASUREMENT_BYTES`].
     measurements: String,
     /// Diagnostic lines (for error reporting / `--debug`).
     diagnostics: String,
+}
+
+impl CapturedAuditStderr {
+    fn combined_for_debug(&self) -> String {
+        match (self.diagnostics.trim(), self.measurements.trim()) {
+            ("", "") => String::new(),
+            (diag, "") => diag.to_string(),
+            ("", meas) => meas.to_string(),
+            (diag, meas) => format!("{diag}\n{meas}"),
+        }
+    }
+}
+
+fn push_line_if_fits(buf: &mut String, line: &str, max_bytes: usize) -> bool {
+    let needed = line.len().saturating_add(1);
+    if buf.len().saturating_add(needed) > max_bytes {
+        return false;
+    }
+    buf.push_str(line);
+    buf.push('\n');
+    true
+}
+
+/// Reads bytes until `\n` or EOF while storing at most `max_bytes` in `out` (discarding any
+/// overflow bytes from the same line without unbounded allocation).
+async fn read_line_capped<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<usize> {
+    out.clear();
+    let mut total_read = 0usize;
+    loop {
+        let buf = reader.fill_buf().await?;
+        if buf.is_empty() {
+            return Ok(total_read);
+        }
+        let (consume_len, found_newline) = match buf.iter().position(|&b| b == b'\n') {
+            Some(idx) => (idx + 1, true),
+            None => (buf.len(), false),
+        };
+        if out.len() < max_bytes {
+            let take = (max_bytes - out.len()).min(consume_len);
+            out.extend_from_slice(&buf[..take]);
+        }
+        reader.consume(consume_len);
+        total_read += consume_len;
+        if found_newline {
+            return Ok(total_read);
+        }
+    }
 }
 
 async fn read_deep_audit_stderr(
@@ -181,51 +289,62 @@ async fn read_deep_audit_stderr(
         };
     };
 
+    read_deep_audit_stderr_from(pipe, MAX_SUMMARY_MEASUREMENT_BYTES, MAX_SILENCEDETECT_BYTES).await
+}
+
+async fn read_deep_audit_stderr_from<R: AsyncRead + Unpin>(
+    pipe: R,
+    max_summary_bytes: usize,
+    max_silencedetect_bytes: usize,
+) -> CapturedAuditStderr {
     let mut reader = BufReader::new(pipe);
     let mut raw_buf = Vec::with_capacity(512);
-    let mut measurements = String::new();
+    let mut silence_measurements = String::new();
+    let mut summary_measurements = String::new();
     let mut diag_ring: VecDeque<String> = VecDeque::with_capacity(MAX_DIAGNOSTIC_LINES);
     let mut silence_lines = 0usize;
     let mut in_loudnorm_json = false;
     let mut saw_loudnorm_header = false;
 
     loop {
-        raw_buf.clear();
-        match reader.read_until(b'\n', &mut raw_buf).await {
+        match read_line_capped(&mut reader, &mut raw_buf, MAX_SINGLE_LINE_BYTES).await {
             Ok(0) => break,
             Ok(_) => {
-                let slice = if raw_buf.len() > MAX_SINGLE_LINE_BYTES {
-                    &raw_buf[..MAX_SINGLE_LINE_BYTES]
-                } else {
-                    &raw_buf[..]
-                };
-                let line_owned = String::from_utf8_lossy(slice);
+                let line_owned = String::from_utf8_lossy(&raw_buf);
                 let trimmed = line_owned.trim_end_matches(['\r', '\n']);
                 let stripped = trimmed.trim();
 
+                if in_loudnorm_json {
+                    if stripped.starts_with("[Parsed_") || is_silencedetect_log_line(stripped) {
+                        in_loudnorm_json = false;
+                        saw_loudnorm_header = false;
+                    } else {
+                        let _ = push_line_if_fits(
+                            &mut summary_measurements,
+                            trimmed,
+                            max_summary_bytes,
+                        );
+                        if stripped.contains('}') {
+                            in_loudnorm_json = false;
+                            saw_loudnorm_header = false;
+                        }
+                        continue;
+                    }
+                }
+
                 if stripped.starts_with("[Parsed_loudnorm_") {
                     saw_loudnorm_header = true;
-                    measurements.push_str(trimmed);
-                    measurements.push('\n');
+                    let _ =
+                        push_line_if_fits(&mut summary_measurements, trimmed, max_summary_bytes);
                     if stripped.contains('{') && !stripped.contains('}') {
                         in_loudnorm_json = true;
                     }
                     continue;
                 }
 
-                if in_loudnorm_json {
-                    measurements.push_str(trimmed);
-                    measurements.push('\n');
-                    if stripped.contains('}') {
-                        in_loudnorm_json = false;
-                        saw_loudnorm_header = false;
-                    }
-                    continue;
-                }
-
                 if saw_loudnorm_header && stripped.starts_with('{') {
-                    measurements.push_str(trimmed);
-                    measurements.push('\n');
+                    let _ =
+                        push_line_if_fits(&mut summary_measurements, trimmed, max_summary_bytes);
                     if !stripped.contains('}') {
                         in_loudnorm_json = true;
                     } else {
@@ -235,21 +354,28 @@ async fn read_deep_audit_stderr(
                 }
 
                 if stripped.starts_with("[Parsed_astats_") {
-                    measurements.push_str(trimmed);
-                    measurements.push('\n');
+                    saw_loudnorm_header = false;
+                    let _ =
+                        push_line_if_fits(&mut summary_measurements, trimmed, max_summary_bytes);
                     continue;
                 }
 
                 if is_silencedetect_log_line(stripped) {
-                    if silence_lines < MAX_SILENCEDETECT_LINES {
+                    saw_loudnorm_header = false;
+                    if silence_lines < MAX_SILENCEDETECT_LINES
+                        && push_line_if_fits(
+                            &mut silence_measurements,
+                            trimmed,
+                            max_silencedetect_bytes,
+                        )
+                    {
                         silence_lines += 1;
-                        measurements.push_str(trimmed);
-                        measurements.push('\n');
                     }
                     continue;
                 }
 
                 if !stripped.is_empty() {
+                    saw_loudnorm_header = false;
                     if diag_ring.len() == MAX_DIAGNOSTIC_LINES {
                         diag_ring.pop_front();
                     }
@@ -260,6 +386,10 @@ async fn read_deep_audit_stderr(
         }
     }
 
+    let mut measurements =
+        String::with_capacity(silence_measurements.len() + summary_measurements.len());
+    measurements.push_str(&silence_measurements);
+    measurements.push_str(&summary_measurements);
     let diagnostics = diag_ring.into_iter().collect::<Vec<_>>().join("\n");
     CapturedAuditStderr {
         measurements,
@@ -267,16 +397,34 @@ async fn read_deep_audit_stderr(
     }
 }
 
+struct DeepAuditContext<'a> {
+    ffmpeg_binary: &'a Path,
+    options: AuditOptions,
+    supervisor: &'a Arc<ProcessSupervisor>,
+    cancel: CancellationToken,
+    debug_sink: Option<&'a AuditDebugSink>,
+}
+
+impl DeepAuditContext<'_> {
+    fn emit_debug(&self, endpoint: &IoEndpoint, message: impl Into<String>) {
+        if self.options.debug
+            && let Some(sink) = self.debug_sink
+        {
+            sink(AuditDebugLog {
+                endpoint: endpoint.clone(),
+                message: message.into(),
+            });
+        }
+    }
+}
+
 async fn run_single_deep_audit(
-    ffmpeg_binary: &Path,
+    ctx: &DeepAuditContext<'_>,
     endpoint: &IoEndpoint,
     probe: &AudioProbe,
-    options: AuditOptions,
     thread_budget: ThreadBudget,
-    supervisor: &Arc<ProcessSupervisor>,
-    cancel: CancellationToken,
-) -> Result<(SignalMetrics, Option<String>), String> {
-    if cancel.is_cancelled() {
+) -> Result<SignalMetrics, String> {
+    if ctx.cancel.is_cancelled() {
         return Err("deep audit cancelled".to_string());
     }
 
@@ -284,12 +432,21 @@ async fn run_single_deep_audit(
         .as_local_path()
         .ok_or_else(|| format!("unsupported endpoint for deep audit: {endpoint:?}"))?;
 
-    let args = build_deep_audit_args(source, probe.channels, options.has_loudnorm, thread_budget);
-    let debug_cmd = options
-        .debug
-        .then(|| format_ffmpeg_command(ffmpeg_binary, &args));
+    let args = build_deep_audit_args(
+        source,
+        probe.channels,
+        ctx.options.has_loudnorm,
+        thread_budget,
+    );
+    ctx.emit_debug(
+        endpoint,
+        format!(
+            "command: {}",
+            format_ffmpeg_command(ctx.ffmpeg_binary, &args)
+        ),
+    );
 
-    let mut cmd = Command::new(ffmpeg_binary);
+    let mut cmd = Command::new(ctx.ffmpeg_binary);
     cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -307,17 +464,18 @@ async fn run_single_deep_audit(
     let pid_guard;
     let mut child = cmd
         .spawn()
-        .map_err(|err| format!("failed to spawn {:?}: {err}", ffmpeg_binary))?;
+        .map_err(|err| format!("failed to spawn {:?}: {err}", ctx.ffmpeg_binary))?;
 
-    let mut child_tree_guard = supervisor
+    let mut child_tree_guard = ctx
+        .supervisor
         .supervise_child(&child)
         .unwrap_or_else(|_| ChildTreeGuard::fallback_for_child(&child));
-    pid_guard = child.id().map(|pid| supervisor.track_child_pid(pid));
+    pid_guard = child.id().map(|pid| ctx.supervisor.track_child_pid(pid));
     let stderr_pipe = child.stderr.take();
 
     let wait_outcome = tokio::select! {
         biased;
-        _ = cancel.cancelled() => None,
+        _ = ctx.cancel.cancelled() => None,
         res = async {
             tokio::join!(
                 child.wait(),
@@ -345,8 +503,15 @@ async fn run_single_deep_audit(
     };
 
     let status = status_res.map_err(|err| format!("failed waiting for ffmpeg: {err}"))?;
-    if cancel.is_cancelled() {
+    if ctx.cancel.is_cancelled() {
         return Err("deep audit cancelled".to_string());
+    }
+
+    if ctx.options.debug {
+        let debug_stderr = captured.combined_for_debug();
+        if !debug_stderr.is_empty() {
+            ctx.emit_debug(endpoint, format!("stderr:\n{debug_stderr}"));
+        }
     }
 
     if !status.success() {
@@ -355,7 +520,7 @@ async fn run_single_deep_audit(
         } else {
             captured.diagnostics.as_str()
         };
-        let formatted = if options.debug {
+        let formatted = if ctx.options.debug {
             format_ffmpeg_stderr(combined, true)
         } else {
             format_info_mode_error_stderr(combined)
@@ -372,7 +537,7 @@ async fn run_single_deep_audit(
         parse_deep_audit_stderr(&captured.measurements, probe.duration_secs, probe.channels)
             .map_err(|err| err.to_string())?;
 
-    Ok((metrics, debug_cmd))
+    Ok(metrics)
 }
 
 struct PendingAuditTask {
@@ -394,6 +559,36 @@ pub async fn audit_endpoints(
     cancel: CancellationToken,
     progress_tx: Option<mpsc::Sender<AuditProgress>>,
 ) -> AuditReport {
+    audit_endpoints_with_hooks(
+        prober,
+        ffmpeg_binary,
+        endpoints,
+        options,
+        supervisor,
+        cancel,
+        AuditHooks {
+            progress_tx,
+            debug_sink: None,
+        },
+    )
+    .await
+}
+
+/// Variant of [`audit_endpoints`] accepting [`AuditHooks`] (progress channel and optional
+/// [`AuditDebugSink`] emitting FFmpeg commands and stderr diagnostics when `options.debug == true`).
+pub async fn audit_endpoints_with_hooks(
+    prober: Arc<dyn AudioProber>,
+    ffmpeg_binary: PathBuf,
+    endpoints: Vec<IoEndpoint>,
+    options: AuditOptions,
+    supervisor: Arc<ProcessSupervisor>,
+    cancel: CancellationToken,
+    hooks: AuditHooks,
+) -> AuditReport {
+    let AuditHooks {
+        progress_tx,
+        debug_sink,
+    } = hooks;
     let started = Instant::now();
     let probe_concurrency = detect_logical_cores().clamp(2, 16);
     let probed = probe_endpoints(prober, endpoints, probe_concurrency, cancel.clone()).await;
@@ -417,7 +612,7 @@ pub async fn audit_endpoints(
                 let weight = probe
                     .duration_secs
                     .filter(|d| d.is_finite() && *d > 0.0)
-                    .unwrap_or_else(|| (probe.file_size_bytes as f64) / 100_000.0);
+                    .unwrap_or((probe.file_size_bytes as f64) / 100_000.0);
                 pending.push(PendingAuditTask {
                     orig_index,
                     endpoint,
@@ -469,19 +664,17 @@ pub async fn audit_endpoints(
         let ffmpeg = ffmpeg_binary.clone();
         let sup = Arc::clone(&supervisor);
         let tok = cancel.clone();
+        let sink = debug_sink.clone();
 
         in_flight.spawn(async move {
-            let res = run_single_deep_audit(
-                &ffmpeg,
-                &task.endpoint,
-                &task.probe,
+            let ctx = DeepAuditContext {
+                ffmpeg_binary: &ffmpeg,
                 options,
-                budget,
-                &sup,
-                tok,
-            )
-            .await
-            .map(|(metrics, _cmd)| metrics);
+                supervisor: &sup,
+                cancel: tok,
+                debug_sink: sink.as_ref(),
+            };
+            let res = run_single_deep_audit(&ctx, &task.endpoint, &task.probe, budget).await;
             (task.orig_index, task.endpoint, task.probe, res)
         });
         true
@@ -599,6 +792,90 @@ mod tests {
             "[Parsed_astats_3 @ 0x3] Peak level dB: -6.0"
         ));
         assert!(!is_silencedetect_log_line("unrelated stderr line"));
+    }
+
+    #[tokio::test]
+    async fn read_deep_audit_stderr_caps_measurements_without_starving_summary() {
+        use std::io::Cursor;
+
+        // 1. Massive silencedetect flood saturates its own byte cap while preserving trailing
+        //    loudnorm JSON + astats summary so `parse_deep_audit_stderr` still succeeds.
+        let mut flood = String::new();
+        for i in 0..200 {
+            let start = f64::from(i) * 2.0;
+            let end = start + 1.0;
+            flood.push_str(&format!(
+                "[Parsed_silencedetect_2 @ 0x1] silence_start: {start:.3}\n\
+                 [Parsed_silencedetect_2 @ 0x1] silence_end: {end:.3} | silence_duration: 1.000\n"
+            ));
+        }
+        flood.push_str(
+            "[Parsed_loudnorm_1 @ 0x2] \n\
+             {\n\
+             \t\"input_i\" : \"-16.50\",\n\
+             \t\"input_tp\" : \"-2.10\",\n\
+             \t\"input_lra\" : \"4.20\",\n\
+             \t\"input_thresh\" : \"-27.00\",\n\
+             \t\"output_i\" : \"-16.00\",\n\
+             \t\"output_tp\" : \"-1.50\",\n\
+             \t\"output_lra\" : \"4.00\",\n\
+             \t\"output_thresh\" : \"-26.50\",\n\
+             \t\"normalization_type\" : \"dynamic\",\n\
+             \t\"target_offset\" : \"0.10\"\n\
+             }\n\
+             [Parsed_astats_3 @ 0x3] Overall\n\
+             [Parsed_astats_3 @ 0x3] DC offset: 0.001000\n\
+             [Parsed_astats_3 @ 0x3] Peak level dB: -2.10\n\
+             [Parsed_astats_3 @ 0x3] RMS level dB: -18.50\n\
+             [Parsed_astats_3 @ 0x3] Flat factor: 0.000000\n\
+             [Parsed_astats_3 @ 0x3] Peak count: 2\n",
+        );
+
+        let max_summary = 2048;
+        let max_silence = 1024;
+        let captured =
+            read_deep_audit_stderr_from(Cursor::new(flood.into_bytes()), max_summary, max_silence)
+                .await;
+        assert!(
+            captured.measurements.len() <= max_summary + max_silence,
+            "measurements exceeded cap: {} > {}",
+            captured.measurements.len(),
+            max_summary + max_silence
+        );
+        let parsed = parse_deep_audit_stderr(&captured.measurements, Some(400.0), 1)
+            .expect("trailing loudnorm + astats must survive silencedetect cap");
+        assert_eq!(parsed.lufs, Some(-16.5));
+        assert_eq!(parsed.sample_peak_db, Some(-2.1));
+        assert!(!parsed.silence.intervals.is_empty());
+
+        // 2. Pathological unterminated loudnorm JSON + astats spam is capped strictly to
+        //    `max_summary` and drains cleanly to EOF.
+        let mut spam = String::from("[Parsed_loudnorm_1 @ 0x2] {\n");
+        for i in 0..500 {
+            spam.push_str(&format!("\"k{i}\": \"{}\",\n", "x".repeat(120)));
+        }
+        for i in 0..500 {
+            spam.push_str(&format!("[Parsed_astats_3 @ 0x3] Peak level dB: -{i}.0\n"));
+        }
+        let capped_spam =
+            read_deep_audit_stderr_from(Cursor::new(spam.into_bytes()), 1024, 512).await;
+        assert!(
+            capped_spam.measurements.len() <= 1024,
+            "summary cap violated: {}",
+            capped_spam.measurements.len()
+        );
+
+        // 3. Oversized single line without newline is truncated at MAX_SINGLE_LINE_BYTES while
+        //    following valid lines are still read cleanly.
+        let mut huge_line = vec![b'z'; MAX_SINGLE_LINE_BYTES * 3];
+        huge_line.push(b'\n');
+        huge_line.extend_from_slice(b"[Parsed_astats_3 @ 0x3] Peak level dB: -3.50\n");
+        let capped_line = read_deep_audit_stderr_from(Cursor::new(huge_line), 4096, 4096).await;
+        assert!(capped_line.diagnostics.len() <= MAX_SINGLE_LINE_BYTES);
+        assert!(
+            capped_line.measurements.contains("Peak level dB: -3.50"),
+            "subsequent line after oversized line must still be captured"
+        );
     }
 
     #[tokio::test]

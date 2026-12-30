@@ -17,9 +17,9 @@ pub mod probe;
 pub use audit::{
     Advisor, AdvisorThresholds, AuditErrorEntry, AuditFileEntry, AuditInput, AuditParseError,
     AuditReport, DeepAuditFiltergraph, InfoAnomalies, LoudnessSpread, ModalProfile, ModalSignature,
-    Recommendation, RecommendationRule, RecommendationScope, RecommendationSeverity, SignalMetrics,
-    SilenceInterval, SilenceStats, build_deep_audit_filtergraph, combined_action_flags,
-    compute_modal_profile, parse_deep_audit_stderr,
+    Recommendation, RecommendationRule, RecommendationScope, RecommendationSeverity, SignalAlert,
+    SignalMetrics, SilenceInterval, SilenceStats, build_deep_audit_filtergraph,
+    combined_action_flags, compute_modal_profile, parse_deep_audit_stderr,
 };
 
 pub use contracts::{

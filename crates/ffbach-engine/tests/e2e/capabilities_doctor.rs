@@ -1,13 +1,15 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use ffbach_core::{
     AudioProbe, ConversionPlan, IoEndpoint, PlannedAction, PlannedJob, ProbeSource, SampleFormat,
 };
 use ffbach_engine::{
-    AudioEngine, BinaryStatus, CacheStatus, DebugLog, DoctorOptions, EngineError,
-    FfmpegAudioEngine, FfmpegCapabilityCache, PresetsStatus, run_doctor_with_options,
+    AudioEngine, BinaryStatus, CacheStatus, CapabilityError, DebugLog, DoctorOptions, EngineError,
+    FfmpegAudioEngine, FfmpegCapabilityCache, PresetsStatus, ProcessSupervisor, is_process_alive,
+    run_doctor_with_options,
 };
 use serde_json::Value;
 use tempfile::{TempDir, tempdir};
@@ -275,4 +277,170 @@ async fn debug_sink_emits_command_on_stream_copy_and_ffmpeg_failure() {
             .any(|entry| entry.job_id == 9 && entry.message.starts_with("command: ffmpeg")),
         "expected debug sink to record full ffmpeg command, got: {recorded:?}"
     );
+}
+
+fn write_slow_query_wrapper(dir: &Path, pid_dir: &Path, stem: &str) -> PathBuf {
+    fs::create_dir_all(pid_dir).expect("create pid dir");
+
+    #[cfg(windows)]
+    {
+        let ps1 = dir.join(format!("{stem}.ps1"));
+        let cmd = dir.join(format!("{stem}.cmd"));
+        let ps_body = r#"param([string]$PidDir)
+$p = Start-Process -FilePath 'ffmpeg' -ArgumentList '-hide_banner','-nostdin','-v','error','-f','lavfi','-i','anullsrc=r=8000:d=30','-af','arealtime','-f','null','-' -PassThru -WindowStyle Hidden
+$tmp = Join-Path $PidDir ("{0}.tmp" -f $p.Id)
+$dst = Join-Path $PidDir ("{0}.pid" -f $p.Id)
+[System.IO.File]::WriteAllText($tmp, $p.Id.ToString())
+Move-Item -LiteralPath $tmp -Destination $dst -Force
+$p.WaitForExit()
+"#;
+        fs::write(&ps1, ps_body).expect("write query wrapper ps1");
+        let cmd_body = format!(
+            "@powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\" \"{}\"\r\n",
+            ps1.display(),
+            pid_dir.display()
+        );
+        fs::write(&cmd, cmd_body).expect("write query wrapper cmd");
+        cmd
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join(format!("{stem}.sh"));
+        let body = format!(
+            "#!/bin/sh\nffmpeg -hide_banner -nostdin -v error -f lavfi -i anullsrc=r=8000:d=30 -af arealtime -f null - >/dev/null 2>&1 &\nchild_pid=$!\nprintf '%s\\n' \"$child_pid\" > \"{0}/$child_pid.tmp\" && mv \"{0}/$child_pid.tmp\" \"{0}/$child_pid.pid\"\nwait \"$child_pid\"\n",
+            pid_dir.display()
+        );
+        fs::write(&script, body).expect("write query wrapper sh");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))
+            .expect("chmod +x query wrapper sh");
+        script
+    }
+}
+
+fn collect_pid_files(pid_dir: &Path) -> Vec<u32> {
+    let Ok(entries) = fs::read_dir(pid_dir) else {
+        return Vec::new();
+    };
+    let mut pids = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("pid")
+            && let Ok(raw) = fs::read_to_string(&path)
+            && let Ok(pid) = raw.trim().parse::<u32>()
+        {
+            pids.push(pid);
+        }
+    }
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+async fn wait_until_cond<F>(timeout: Duration, mut pred: F) -> bool
+where
+    F: FnMut() -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if pred() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    pred()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn capability_query_timeout_and_cancel_kill_wrapper_grandchild_without_orphans() {
+    let dir = TempDir::new().expect("create temp dir");
+
+    // 1. Cancellation with attached ProcessSupervisor kills all concurrent query wrappers and
+    //    their grandchild processes without writing the cache file.
+    let pid_dir_cancel = dir.path().join("pids_cancel");
+    let wrapper_cancel = write_slow_query_wrapper(dir.path(), &pid_dir_cancel, "ffmpeg_cancel");
+    let cache_cancel_path = dir.path().join("cache_cancel.json");
+    let supervisor = Arc::new(ProcessSupervisor::new());
+    let cache_cancel = FfmpegCapabilityCache::with_paths(&wrapper_cancel, &cache_cancel_path)
+        .with_process_supervisor(Arc::clone(&supervisor));
+
+    let cancel = CancellationToken::new();
+    let probe_cancel = cancel.clone();
+    let handle =
+        tokio::spawn(async move { cache_cancel.load_or_probe_cancellable(probe_cancel).await });
+
+    let started = wait_until_cond(Duration::from_secs(10), || {
+        !collect_pid_files(&pid_dir_cancel).is_empty() && !supervisor.active_child_pids().is_empty()
+    })
+    .await;
+    assert!(
+        started,
+        "expected capability query wrapper and grandchild to start"
+    );
+
+    let tracked_pids = supervisor.active_child_pids();
+    cancel.cancel();
+
+    let cancel_err = handle
+        .await
+        .expect("cancelled capability task must not panic")
+        .expect_err("cancelled capability query must fail");
+    assert_eq!(cancel_err, CapabilityError::Cancelled);
+    assert!(!cache_cancel_path.exists());
+    assert!(
+        supervisor.active_child_pids().is_empty(),
+        "supervisor must unregister all query child PIDs after cancel"
+    );
+
+    for pid in tracked_pids
+        .into_iter()
+        .chain(collect_pid_files(&pid_dir_cancel))
+    {
+        let dead = wait_until_cond(Duration::from_secs(3), || !is_process_alive(pid)).await;
+        assert!(
+            dead,
+            "cancelled capability query left orphan process pid={pid}"
+        );
+    }
+
+    // 2. Timeout WITHOUT an explicit ProcessSupervisor kills wrapper + grandchild process trees
+    //    via ChildTreeGuard::supervise_or_fallback and returns ProbeFailed ("timed out").
+    let pid_dir_timeout = dir.path().join("pids_timeout");
+    let wrapper_timeout = write_slow_query_wrapper(dir.path(), &pid_dir_timeout, "ffmpeg_timeout");
+    let cache_timeout_path = dir.path().join("cache_timeout.json");
+    let cache_timeout = FfmpegCapabilityCache::with_paths(&wrapper_timeout, &cache_timeout_path)
+        .with_query_timeout(Duration::from_secs(3));
+
+    let started_at = Instant::now();
+    let timeout_err = cache_timeout
+        .load_or_probe()
+        .await
+        .expect_err("hung capability query must time out");
+    assert!(
+        started_at.elapsed() < Duration::from_secs(10),
+        "capability query timeout should complete promptly, elapsed={:?}",
+        started_at.elapsed()
+    );
+    assert!(
+        matches!(
+            timeout_err,
+            CapabilityError::ProbeFailed { ref message } if message.contains("timed out")
+        ),
+        "expected ProbeFailed timeout error, got {timeout_err:?}"
+    );
+    assert!(!cache_timeout_path.exists());
+
+    let timeout_pids = collect_pid_files(&pid_dir_timeout);
+    assert!(
+        !timeout_pids.is_empty(),
+        "expected wrapper to record grandchild pid before timeout fired"
+    );
+    for pid in timeout_pids {
+        let dead = wait_until_cond(Duration::from_secs(3), || !is_process_alive(pid)).await;
+        assert!(
+            dead,
+            "timed-out capability query left orphan grandchild pid={pid}"
+        );
+    }
 }

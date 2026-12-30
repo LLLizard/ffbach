@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting a bug! Please fill out the fields below and attach `ffbach doctor` and `--debug` output so we can reproduce the issue quickly.
+        Thanks for reporting a bug! Please fill out the fields below and attach `ffbach doctor` output so we can reproduce the issue quickly.
 
   - type: textarea
     id: description
@@ -43,6 +43,8 @@ body:
         - Windows (x86_64)
         - Linux (x86_64 gnu)
         - Linux (x86_64 musl)
+        - Linux (aarch64 gnu)
+        - Linux (aarch64 musl)
         - Other
     validations:
       required: true
@@ -52,7 +54,7 @@ body:
     attributes:
       label: ffbach version
       description: Output of `ffbach --version` (or commit hash if built from source).
-      placeholder: ffbach 0.1.0
+      placeholder: e.g. ffbach 0.1.1 (or git commit)
     validations:
       required: true
 
@@ -68,8 +70,7 @@ body:
   - type: textarea
     id: debug_log
     attributes:
-      label: Command output with `--debug`
-      description: Re-run the failing command with `--debug` and paste the emitted FFmpeg/ffprobe command lines and error output below (redact private paths if needed).
-      render: text
+      label: Command output / `--debug` log
+      description: Paste relevant command output or re-run with `--debug` (especially useful for `convert` and `info --deep`, or when probing fails). Redact any private paths if needed.
     validations:
       required: false
