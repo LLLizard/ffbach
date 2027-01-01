@@ -339,6 +339,10 @@ mod platform {
 
     use super::DiskSpaceError;
 
+    fn statvfs_u64<T: TryInto<u64>>(value: T) -> u64 {
+        value.try_into().unwrap_or(0)
+    }
+
     pub(super) fn probe_existing_dir(
         existing_dir: &Path,
     ) -> Result<VolumeSpaceInfo, DiskSpaceError> {
@@ -363,11 +367,11 @@ mod platform {
             });
         }
 
-        let frsize = u64::try_from(stat.f_frsize).unwrap_or(0);
-        let bsize = u64::try_from(stat.f_bsize).unwrap_or(0);
+        let frsize = statvfs_u64(stat.f_frsize);
+        let bsize = statvfs_u64(stat.f_bsize);
         let block_size = if frsize > 0 { frsize } else { bsize };
-        let bavail = u64::try_from(stat.f_bavail).unwrap_or(0);
-        let blocks = u64::try_from(stat.f_blocks).unwrap_or(0);
+        let bavail = statvfs_u64(stat.f_bavail);
+        let blocks = statvfs_u64(stat.f_blocks);
 
         let available_bytes = bavail.saturating_mul(block_size);
         let total_bytes = Some(blocks.saturating_mul(block_size));
