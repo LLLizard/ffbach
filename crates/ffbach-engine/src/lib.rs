@@ -7,6 +7,7 @@ pub mod atomic;
 pub mod audit;
 pub mod capabilities;
 pub mod discovery;
+pub mod disk;
 pub mod dispatcher;
 pub mod doctor;
 pub mod engine;
@@ -41,6 +42,10 @@ pub use capabilities::{
 pub use discovery::{
     DiscoveredInput, DiscoveryError, DiscoveryOptions, DiscoveryReport, DiscoveryStats,
     discover_inputs, discover_inputs_with_report, discover_local_inputs, parse_stdin_paths,
+};
+pub use disk::{
+    DiskSpaceCheckOutcome, DiskSpaceError, check_batch_disk_space, check_batch_disk_space_with,
+    probe_volume_space, probe_volume_space_blocking,
 };
 pub use dispatcher::{
     BatchDispatcher, BatchRunReport, DispatcherConfig, JobFailure, LOCAL_IO_CONCURRENCY_CAP,
@@ -283,6 +288,7 @@ mod tests {
             delete_source_after: false,
             estimated_weight: 3.0,
             warnings: vec![],
+            decision_notes: vec![],
         };
 
         let (tx, mut rx) = mpsc::channel(8);
@@ -339,6 +345,8 @@ mod tests {
         assert_owned_and_serde::<DiscoveredInput>();
         assert_owned_and_serde::<DiscoveryStats>();
         assert_owned_and_serde::<DiscoveryReport>();
+        assert_owned_and_serde::<DiskSpaceError>();
+        assert_owned_and_serde::<DiskSpaceCheckOutcome>();
     }
 
     #[test]

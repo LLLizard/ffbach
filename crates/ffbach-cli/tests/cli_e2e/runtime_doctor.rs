@@ -912,3 +912,220 @@ fn cli_e2e_stdin_cancellation_exits_130() {
         );
     }
 }
+
+#[test]
+fn cli_e2e_s5_03_events_jsonl_streams_valid_ndjson_with_summary() {
+    use ffbach_core::{EVENT_STREAM_SCHEMA_VERSION, EventPayload, parse_event_jsonl_line};
+
+    let fixtures = shared_fixtures();
+    let work = TempDir::new().expect("temp workdir");
+    let out_mixed = work.path().join("out_mixed");
+    fs::create_dir_all(&out_mixed).unwrap();
+
+    // 1. Mixed batch with --events jsonl + CLICOLOR_FORCE=1:
+    //    - conv.wav: 2-pass --loudnorm-linear conversion to FLAC (emits pass 1 & pass 2 progress)
+    //    - skip.wav: existing destination skipped
+    //    - corrupt.wav: invalid audio triggering preflight JobFailed
+    let conv_src = work.path().join("conv.wav");
+    let skip_src = work.path().join("skip.wav");
+    let corrupt_src = work.path().join("corrupt.wav");
+    fs::copy(&fixtures.hires_96k_24b_stereo_wav, &conv_src).unwrap();
+    fs::copy(&fixtures.wav_16b_44k1_stereo, &skip_src).unwrap();
+    fs::write(&corrupt_src, b"not a valid audio file").unwrap();
+    fs::write(out_mixed.join("skip.flac"), b"existing output").unwrap();
+
+    let mixed = ffbach_cmd()
+        .current_dir(work.path())
+        .env_remove("NO_COLOR")
+        .env("CLICOLOR_FORCE", "1")
+        .args([
+            conv_src.to_str().unwrap(),
+            skip_src.to_str().unwrap(),
+            corrupt_src.to_str().unwrap(),
+            "-f",
+            "flac",
+            "--loudnorm-linear",
+            "--events",
+            "jsonl",
+            "-o",
+            out_mixed.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run ffbach --events jsonl on mixed batch");
+
+    let mixed_stdout = String::from_utf8(mixed.stdout).expect("NDJSON stdout must be valid UTF-8");
+    let mixed_stderr = String::from_utf8_lossy(&mixed.stderr);
+
+    assert!(
+        !mixed.status.success(),
+        "batch with corrupt file must exit non-zero"
+    );
+    assert!(
+        !mixed_stdout.contains("\x1b["),
+        "NDJSON stdout must NEVER contain ANSI even under CLICOLOR_FORCE=1:\n{mixed_stdout}"
+    );
+    assert!(
+        !mixed_stdout.contains("Done:")
+            && !mixed_stdout.contains("Hint:")
+            && !mixed_stdout.contains("[OK]"),
+        "NDJSON stdout must contain no human summary or status lines:\n{mixed_stdout}"
+    );
+
+    let lines: Vec<&str> = mixed_stdout.lines().collect();
+    assert!(
+        lines.len() >= 6,
+        "expected full lifecycle NDJSON records, got {} lines:\n{mixed_stdout}",
+        lines.len()
+    );
+
+    let records: Vec<_> = lines
+        .iter()
+        .map(|line| {
+            let rec = parse_event_jsonl_line(line)
+                .unwrap_or_else(|e| panic!("invalid NDJSON line ({e}): {line}"));
+            assert_eq!(rec.schema_version, EVENT_STREAM_SCHEMA_VERSION);
+            rec
+        })
+        .collect();
+
+    assert!(
+        matches!(
+            records.first().map(|r| &r.payload),
+            Some(EventPayload::BatchStarted { total_jobs: 3, .. })
+        ),
+        "first NDJSON record must be batch_started with total_jobs=3, got {:?}",
+        records.first()
+    );
+
+    let mut saw_started = false;
+    let mut saw_pass1 = false;
+    let mut saw_pass2 = false;
+    let mut completed_bytes = None;
+    let mut saw_skipped = false;
+    let mut saw_failed = false;
+
+    for rec in &records {
+        match &rec.payload {
+            EventPayload::JobStarted {
+                source,
+                destination,
+                ..
+            } if source.ends_with("conv.wav") && destination.ends_with("conv.flac") => {
+                saw_started = true;
+            }
+            EventPayload::JobProgress { pass: 1, .. } => saw_pass1 = true,
+            EventPayload::JobProgress { pass: 2, .. } => saw_pass2 = true,
+            EventPayload::JobCompleted { output_bytes, .. } => {
+                completed_bytes = *output_bytes;
+            }
+            EventPayload::JobSkipped { reason, .. } if reason.contains("already exists") => {
+                saw_skipped = true;
+            }
+            EventPayload::JobFailed { error, .. } if !error.is_empty() => {
+                saw_failed = true;
+            }
+            _ => {}
+        }
+    }
+
+    let expected_flac_len = fs::metadata(out_mixed.join("conv.flac"))
+        .expect("conv.flac must exist")
+        .len();
+    assert!(
+        saw_started,
+        "missing job_started for conv.wav:\n{mixed_stdout}"
+    );
+    assert!(saw_pass1, "missing pass 1 job_progress:\n{mixed_stdout}");
+    assert!(saw_pass2, "missing pass 2 job_progress:\n{mixed_stdout}");
+    assert_eq!(
+        completed_bytes,
+        Some(expected_flac_len),
+        "job_completed output_bytes must match written file size"
+    );
+    assert!(saw_skipped, "missing job_skipped:\n{mixed_stdout}");
+    assert!(saw_failed, "missing job_failed:\n{mixed_stdout}");
+
+    match records.last().map(|r| &r.payload) {
+        Some(EventPayload::BatchFinished { summary }) => {
+            assert_eq!(summary.total, 3);
+            assert_eq!(summary.converted, 1);
+            assert_eq!(summary.stream_copied, 0);
+            assert_eq!(summary.skipped, 1);
+            assert_eq!(summary.failed, 1);
+            assert!(summary.input_bytes > 0);
+            assert_eq!(summary.output_bytes, expected_flac_len);
+        }
+        other => panic!("last NDJSON record must be batch_finished, got {other:?}"),
+    }
+
+    assert!(
+        mixed_stderr.contains("Errors (1):") && mixed_stderr.contains("corrupt.wav"),
+        "expected error summary on stderr:\n{mixed_stderr}"
+    );
+    assert!(
+        !mixed_stderr.contains("[OK]") && !mixed_stderr.contains("[SKIP]"),
+        "stderr must not emit redundant linear [OK]/[SKIP] lines in --events jsonl mode:\n{mixed_stderr}"
+    );
+    assert_no_leftover_temps(&out_mixed);
+
+    // 2. Clean stream-copy run with --events jsonl --quiet:
+    //    stdout still emits full NDJSON stream and stderr is completely empty.
+    let out_copy = work.path().join("out_copy");
+    let copy_run = ffbach_cmd()
+        .current_dir(work.path())
+        .args([
+            skip_src.to_str().unwrap(),
+            "-f",
+            "wav",
+            "--events",
+            "jsonl",
+            "--quiet",
+            "-o",
+            out_copy.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run ffbach --events jsonl --quiet for stream-copy");
+
+    let copy_stdout = String::from_utf8(copy_run.stdout).expect("UTF-8 NDJSON stdout");
+    let copy_stderr = String::from_utf8_lossy(&copy_run.stderr);
+    assert!(
+        copy_run.status.success(),
+        "stream-copy --events jsonl --quiet failed:\nstdout:\n{copy_stdout}\nstderr:\n{copy_stderr}"
+    );
+    assert!(
+        copy_stderr.trim().is_empty(),
+        "expected completely empty stderr on clean --events jsonl --quiet run, got:\n{copy_stderr}"
+    );
+    let copy_records: Vec<_> = copy_stdout
+        .lines()
+        .map(|l| parse_event_jsonl_line(l).expect("valid NDJSON line"))
+        .collect();
+    assert!(matches!(
+        copy_records.first().map(|r| &r.payload),
+        Some(EventPayload::BatchStarted { total_jobs: 1, .. })
+    ));
+    match copy_records.last().map(|r| &r.payload) {
+        Some(EventPayload::BatchFinished { summary }) => {
+            assert_eq!(summary.total, 1);
+            assert_eq!(summary.converted, 0);
+            assert_eq!(summary.stream_copied, 1);
+            assert_eq!(summary.skipped, 0);
+            assert_eq!(summary.failed, 0);
+        }
+        other => panic!("expected batch_finished summary, got {other:?}"),
+    }
+    assert!(out_copy.join("skip.wav").is_file());
+    assert_no_leftover_temps(&out_copy);
+
+    // 3. --events jsonl conflicts with --dry-run (prevents corrupting NDJSON stdout).
+    let conflict = ffbach_cmd()
+        .current_dir(work.path())
+        .args([skip_src.to_str().unwrap(), "--events", "jsonl", "--dry-run"])
+        .output()
+        .expect("run conflicting --events jsonl --dry-run");
+    assert!(!conflict.status.success());
+    assert!(
+        conflict.stdout.is_empty(),
+        "conflicting invocation must leave stdout empty"
+    );
+}

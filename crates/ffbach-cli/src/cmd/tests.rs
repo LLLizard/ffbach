@@ -8,7 +8,10 @@ use ffbach_core::{
 use ffbach_engine::{DiscoveryStats, DoctorReport, LoadedPresetCatalog};
 use indicatif::ProgressStyle;
 
-use super::convert::{SkipBreakdown, format_dry_run_plan, format_skip_hint};
+use super::convert::{
+    DiskSpaceGateAction, SkipBreakdown, evaluate_disk_space_gate, format_dry_run_plan,
+    format_dry_run_size_estimate, format_plan_explanation, format_skip_hint,
+};
 use super::doctor::format_doctor_report;
 use super::info::{audit_progress_template, format_audit_progress_message};
 use super::presets::format_presets_table;
@@ -114,6 +117,7 @@ fn dry_run_formatting_covers_convert_copy_remux_skip_and_in_place() {
                 delete_source_after: true,
                 estimated_weight: 2.0,
                 warnings: vec![],
+                decision_notes: vec![],
             },
             PlannedJob {
                 job_id: 2,
@@ -125,6 +129,7 @@ fn dry_run_formatting_covers_convert_copy_remux_skip_and_in_place() {
                 delete_source_after: false,
                 estimated_weight: 2.0,
                 warnings: vec![],
+                decision_notes: vec![],
             },
             PlannedJob {
                 job_id: 3,
@@ -141,6 +146,7 @@ fn dry_run_formatting_covers_convert_copy_remux_skip_and_in_place() {
                 delete_source_after: false,
                 estimated_weight: 2.0,
                 warnings: vec![],
+                decision_notes: vec![],
             },
             PlannedJob {
                 job_id: 4,
@@ -152,6 +158,7 @@ fn dry_run_formatting_covers_convert_copy_remux_skip_and_in_place() {
                 delete_source_after: false,
                 estimated_weight: 0.0,
                 warnings: vec![],
+                decision_notes: vec![],
             },
             PlannedJob {
                 job_id: 5,
@@ -163,6 +170,7 @@ fn dry_run_formatting_covers_convert_copy_remux_skip_and_in_place() {
                 delete_source_after: false,
                 estimated_weight: 0.0,
                 warnings: vec![],
+                decision_notes: vec![],
             },
         ],
         warnings: vec![],
@@ -714,4 +722,237 @@ async fn resolve_raw_inputs_cancels_promptly_while_stdin_blocks() {
             PathBuf::from("third.flac"),
         ]
     );
+}
+
+#[test]
+fn explain_formatting_single_and_grouped_large_batch() {
+    use ffbach_core::{DecisionCategory, DecisionNote, ProbeSource};
+
+    let probe = AudioProbe {
+        codec: "pcm_s16le".to_string(),
+        is_lossy: false,
+        container: "wav".to_string(),
+        sample_rate: 44_100,
+        channels: 2,
+        channel_layout: Some("stereo".to_string()),
+        sample_format: Some(SampleFormat::Int(16)),
+        bitrate_bps: Some(1_411_200),
+        duration_secs: Some(2.0),
+        file_size_bytes: 352_844,
+        has_video_track: false,
+        cover_art: None,
+        mp4_faststart: None,
+        probe_source: ProbeSource::Native,
+    };
+
+    let shared_notes = vec![
+        DecisionNote::new(
+            DecisionCategory::Action,
+            "convert",
+            "stream copy unavailable: codec differs (pcm_s16le -> flac)",
+        ),
+        DecisionNote::new(
+            DecisionCategory::BitDepth,
+            "16-bit (auto)",
+            "preserved 16-bit lossless source without upsampling",
+        ),
+    ];
+    let unique_notes = vec![DecisionNote::new(
+        DecisionCategory::Action,
+        "stream-copy (fs::copy)",
+        "codec, container, sample rate, and channels already match target",
+    )];
+
+    let mut jobs = Vec::new();
+    for id in 1..=5u64 {
+        jobs.push(PlannedJob {
+            job_id: id,
+            source: IoEndpoint::local_path(format!("workspace/in/track_{id}.wav")),
+            destination: IoEndpoint::local_path(format!("workspace/out/track_{id}.flac")),
+            probe: probe.clone(),
+            action: PlannedAction::Convert(ConversionPlan {
+                encoder: "flac".to_string(),
+                container: "flac".to_string(),
+                sample_rate: 44_100,
+                channels: 2,
+                sample_format: Some(SampleFormat::Int(16)),
+                bitrate_bps: None,
+                compression: Some(8),
+                filter_chain: vec![],
+                codec_args: vec![],
+                strip_cover: true,
+                copy_cover_stream_index: None,
+                two_pass_loudnorm: false,
+            }),
+            in_place: false,
+            delete_source_after: false,
+            estimated_weight: 2.0,
+            warnings: vec![],
+            decision_notes: shared_notes.clone(),
+        });
+    }
+    jobs.push(PlannedJob {
+        job_id: 6,
+        source: IoEndpoint::local_path("workspace/in/direct.wav"),
+        destination: IoEndpoint::local_path("workspace/out/direct.wav"),
+        probe,
+        action: PlannedAction::StreamCopyFile,
+        in_place: false,
+        delete_source_after: false,
+        estimated_weight: 2.0,
+        warnings: vec![],
+        decision_notes: unique_notes,
+    });
+
+    let plan = BatchPlan {
+        jobs,
+        warnings: vec![],
+    };
+    let rendered = format_plan_explanation(&plan, Some(Path::new("workspace")), false);
+    assert!(rendered.contains("Planner explanation:"));
+    assert!(rendered.contains("[CONVERT    ] 5 files ("));
+    assert!(rendered.contains("+2 more)"));
+    assert!(rendered.contains("bit depth:  16-bit (auto)"));
+    assert!(rendered.contains("[STREAM-COPY]"));
+    assert!(rendered.contains("direct.wav ->"));
+    assert!(
+        !rendered.contains("\x1b["),
+        "plain explanation must not contain ANSI escapes"
+    );
+}
+
+#[test]
+fn disk_space_gate_blocks_insufficient_warns_tight_and_respects_ignore_flag() {
+    use ffbach_core::{
+        EstimatedSize, ProbeSource, VolumeDiskDemand, VolumeSpaceInfo, evaluate_disk_space,
+    };
+    use ffbach_engine::DiskSpaceCheckOutcome;
+
+    let ok_report = evaluate_disk_space(&[VolumeDiskDemand {
+        volume: VolumeSpaceInfo {
+            volume_id: "vol-c".to_string(),
+            mount_point: "C:\\".to_string(),
+            available_bytes: 50_000_000,
+            total_bytes: Some(500_000_000),
+        },
+        estimated: EstimatedSize::from_bounds(1_000_000, 2_000_000, 4_000_000),
+        job_count: 2,
+        fallback_jobs: 0,
+    }]);
+    let ok_outcome = DiskSpaceCheckOutcome {
+        report: ok_report.clone(),
+        probe_warnings: vec![],
+    };
+    assert_eq!(
+        evaluate_disk_space_gate(&ok_outcome, false),
+        DiskSpaceGateAction::Proceed
+    );
+
+    let tight_outcome = DiskSpaceCheckOutcome {
+        report: evaluate_disk_space(&[VolumeDiskDemand {
+            volume: VolumeSpaceInfo {
+                volume_id: "vol-d".to_string(),
+                mount_point: "D:\\".to_string(),
+                available_bytes: 3_000_000,
+                total_bytes: Some(50_000_000),
+            },
+            estimated: EstimatedSize::from_bounds(1_000_000, 2_000_000, 4_000_000),
+            job_count: 2,
+            fallback_jobs: 0,
+        }]),
+        probe_warnings: vec![],
+    };
+    match evaluate_disk_space_gate(&tight_outcome, false) {
+        DiskSpaceGateAction::Warn(warnings) => {
+            assert_eq!(warnings.len(), 1);
+            assert!(warnings[0].contains("tight disk space"));
+            assert!(warnings[0].contains("D:\\"));
+        }
+        other => panic!("expected Warn for tight volume, got {other:?}"),
+    }
+
+    let insuff_outcome = DiskSpaceCheckOutcome {
+        report: evaluate_disk_space(&[VolumeDiskDemand {
+            volume: VolumeSpaceInfo {
+                volume_id: "vol-e".to_string(),
+                mount_point: "E:\\".to_string(),
+                available_bytes: 1_500_000,
+                total_bytes: Some(50_000_000),
+            },
+            estimated: EstimatedSize::from_bounds(2_000_000, 5_000_000, 7_000_000),
+            job_count: 4,
+            fallback_jobs: 0,
+        }]),
+        probe_warnings: vec![],
+    };
+    match evaluate_disk_space_gate(&insuff_outcome, false) {
+        DiskSpaceGateAction::Block(msg) => {
+            assert!(msg.contains("insufficient disk space"));
+            assert!(msg.contains("E:\\"));
+            assert!(msg.contains("--ignore-disk-space"));
+            assert!(msg.contains("short by ~3.50 MB"));
+        }
+        other => panic!("expected Block for insufficient volume, got {other:?}"),
+    }
+    match evaluate_disk_space_gate(&insuff_outcome, true) {
+        DiskSpaceGateAction::Warn(warnings) => {
+            assert_eq!(warnings.len(), 1);
+            assert!(warnings[0].contains("--ignore-disk-space"));
+        }
+        other => panic!("expected Warn when ignore_disk_space=true, got {other:?}"),
+    }
+
+    // Dry-run size estimate formatting (active batch vs all-skipped batch)
+    let probe = AudioProbe {
+        codec: "pcm_s16le".to_string(),
+        is_lossy: false,
+        container: "wav".to_string(),
+        sample_rate: 48_000,
+        channels: 2,
+        channel_layout: Some("stereo".to_string()),
+        sample_format: Some(SampleFormat::Int(16)),
+        bitrate_bps: Some(1_536_000),
+        duration_secs: Some(10.0),
+        file_size_bytes: 1_920_044,
+        has_video_track: false,
+        cover_art: None,
+        mp4_faststart: None,
+        probe_source: ProbeSource::Native,
+    };
+    let active_plan = BatchPlan {
+        jobs: vec![PlannedJob {
+            job_id: 1,
+            source: IoEndpoint::local_path("in/a.wav"),
+            destination: IoEndpoint::local_path("out/a.wav"),
+            probe: probe.clone(),
+            action: PlannedAction::StreamCopyFile,
+            in_place: false,
+            delete_source_after: false,
+            estimated_weight: 10.0,
+            warnings: vec![],
+            decision_notes: vec![],
+        }],
+        warnings: vec![],
+    };
+    let line = format_dry_run_size_estimate(&active_plan, Some(&ok_report))
+        .expect("active plan must produce size estimate line");
+    assert!(line.contains("Estimated output: 1.92 MB"));
+    assert!(line.contains("available: 50.00 MB on C:\\"));
+
+    let skip_only_plan = BatchPlan {
+        jobs: vec![PlannedJob {
+            job_id: 1,
+            source: IoEndpoint::local_path("in/a.wav"),
+            destination: IoEndpoint::local_path("out/a.wav"),
+            probe,
+            action: PlannedAction::SkipExisting,
+            in_place: false,
+            delete_source_after: false,
+            estimated_weight: 0.0,
+            warnings: vec![],
+            decision_notes: vec![],
+        }],
+        warnings: vec![],
+    };
+    assert!(format_dry_run_size_estimate(&skip_only_plan, Some(&ok_report)).is_none());
 }

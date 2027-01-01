@@ -1545,6 +1545,7 @@ Error opening input files: Invalid data found when processing input
             delete_source_after: false,
             estimated_weight: 5.0,
             warnings: Vec::new(),
+            decision_notes: Vec::new(),
         };
 
         let (tx, mut rx) = mpsc::channel(8);

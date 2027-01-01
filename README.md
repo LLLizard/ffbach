@@ -66,11 +66,11 @@ Download the archive for your platform from the [GitHub Releases](https://github
 
 | Platform | Target | Archive |
 |---|---|---|
-| **Windows (x64)** | `x86_64-pc-windows-msvc` | `ffbach-v0.1.1-x86_64-pc-windows-msvc.zip` |
-| **Linux (x64, glibc)** | `x86_64-unknown-linux-gnu` | `ffbach-v0.1.1-x86_64-unknown-linux-gnu.tar.gz` |
-| **Linux (x64, static musl)** | `x86_64-unknown-linux-musl` | `ffbach-v0.1.1-x86_64-unknown-linux-musl.tar.gz` |
-| **Linux (ARM64, glibc)** | `aarch64-unknown-linux-gnu` | `ffbach-v0.1.1-aarch64-unknown-linux-gnu.tar.gz` |
-| **Linux (ARM64, static musl)** | `aarch64-unknown-linux-musl` | `ffbach-v0.1.1-aarch64-unknown-linux-musl.tar.gz` |
+| **Windows (x64)** | `x86_64-pc-windows-msvc` | `ffbach-v0.2.0-x86_64-pc-windows-msvc.zip` |
+| **Linux (x64, glibc)** | `x86_64-unknown-linux-gnu` | `ffbach-v0.2.0-x86_64-unknown-linux-gnu.tar.gz` |
+| **Linux (x64, static musl)** | `x86_64-unknown-linux-musl` | `ffbach-v0.2.0-x86_64-unknown-linux-musl.tar.gz` |
+| **Linux (ARM64, glibc)** | `aarch64-unknown-linux-gnu` | `ffbach-v0.2.0-aarch64-unknown-linux-gnu.tar.gz` |
+| **Linux (ARM64, static musl)** | `aarch64-unknown-linux-musl` | `ffbach-v0.2.0-aarch64-unknown-linux-musl.tar.gz` |
 
 <details>
 <summary>Verify checksums (<code>SHA256SUMS.txt</code>)</summary>
@@ -84,7 +84,7 @@ sha256sum -c --ignore-missing SHA256SUMS.txt
 
 ```powershell
 # Windows (PowerShell)
-$archive = "ffbach-v0.1.1-x86_64-pc-windows-msvc.zip"
+$archive = "ffbach-v0.2.0-x86_64-pc-windows-msvc.zip"
 $expected = (Select-String -Path SHA256SUMS.txt -SimpleMatch $archive).Line.Split()[0]
 $actual = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
 if ($actual -eq $expected) { "OK: $archive" } else { throw "Checksum mismatch!" }
@@ -155,8 +155,11 @@ ffbach ./recordings -p voice -R --loudnorm-linear --trim-silence
 ffbach ./lectures -p asr -f wav
 ffbach ./lectures -p voice -f flac --no-loudnorm --keep-cover
 
-# Preview every planned action and DSP chain without creating directories or writing bytes
-ffbach ./lectures -p asr -R -n
+# Preview planned actions, estimated output size, and structured planner rationales
+ffbach ./lectures -p asr -R -n --explain
+
+# Stream live NDJSON progress and summary events on stdout for scripts, CI, or UIs
+ffbach ./lectures -p asr -R -o ./whisper_ready --events jsonl | jq -r '.event'
 
 # Archive mixed WAV/FLAC folders with Smart Auto Bit Depth, updating only newer sources
 ffbach ./raw_audio -p archive -R -u
@@ -256,7 +259,8 @@ strip_cover = true
 | `--include-video` | Boolean | Include video containers (`.mp4`, `.mkv`, `.mov`, `.webm`) in directory scans (default scans audio only; explicit files/globs always accepted; also on `info`) |
 | `--in-place` / `--delete-source` | Boolean (`--delete-source` requires `--in-place`) | Write alongside source files; delete source only after verified rename on extension change |
 | `--on-conflict <POLICY>`, `-y`, `-u` | `skip` (default), `overwrite` (`-y`), `update` (`-u`) | Destination conflict policy (`-u` re-converts only when source is newer) |
-| `-n, --dry-run` | Boolean | Print complete planned actions and DSP specs without writing to disk |
+| `-n, --dry-run` | Boolean | Print planned actions, DSP specs, and estimated output size without writing to disk |
+| `--ignore-disk-space` | Boolean | Bypass the pre-flight destination disk-space safety check |
 
 </details>
 
@@ -296,6 +300,8 @@ strip_cover = true
 | Flag | Values / Default | Description |
 |---|---|---|
 | `-j, --jobs <N>` | Automatic (CPU cores / adaptive I/O cap) | Maximum concurrent workers |
+| `--explain` | Boolean | Print grouped rationales for automatic planner decisions (Stream Copy, bit depth, resampling, dithering, DSP, cover art) |
+| `--events <FORMAT>` | `jsonl` (conflicts with `--dry-run`) | Stream live versioned NDJSON `BatchEvent`/`BatchSummary` records on `stdout` (auto-disables TUI bars) |
 | `-q, --quiet` | Boolean | Suppress TUI progress and normal output (errors only on `stderr`) |
 | `--debug` | Boolean | Print full FFmpeg commands, preset/cache status, and full stderr |
 
@@ -304,7 +310,8 @@ strip_cover = true
 ### Progress and cancellation
 
 - **Interactive TTY (`stderr`):** renders a ~10 FPS `indicatif` progress bar weighted by audio duration (`2×` for 2-pass `--loudnorm-linear`), with an EMA-stabilized ETA and active worker slots.
-- **Pipes, CI & color standards:** non-TTY streams and `-q/--quiet` switch to clean linear logs; ANSI colors follow `NO_COLOR` and `CLICOLOR_FORCE`. Live per-file lines (`[OK]`, `[COPY]`, `[SKIP]`, `[FAIL]`) and warnings stay on `stderr`, keeping `stdout` clean for final telemetry summaries and structured outputs.
+- **Pipes, CI & color standards:** non-TTY streams and `-q/--quiet` switch to clean linear logs; ANSI colors follow `NO_COLOR` and `CLICOLOR_FORCE`. Live per-file lines (`[OK]`, `[COPY]`, `[SKIP]`, `[FAIL]`), `--explain` rationales during live runs, and warnings stay on `stderr`, keeping `stdout` clean for final telemetry summaries and structured outputs.
+- **Machine-readable event streaming (`--events jsonl`):** auto-disables `indicatif` bars and streams compact, line-flushed, ANSI-free NDJSON (`schema_version: 1`) on `stdout` for every `BatchEvent` and final `BatchSummary`, with graceful `BrokenPipe` handling.
 - **Clean `Ctrl+C` / `SIGTERM`:** terminates child `ffmpeg` trees immediately, deletes partial `.tmp` files, prints exact counts for already-committed outputs, and exits with code `130`:
 
 ```text
@@ -348,7 +355,7 @@ Applying the `Advisor`'s recommended pipeline (`--highpass --trim-silence --loud
 
 - **Non-destructive by default.** Outputs go to `./out` (or `-o <DIR>`) and existing targets are skipped, so resuming is instant; overwriting needs `-y` or `-u`. `-n/--dry-run` writes zero bytes.
 - **In-place mode.** `--in-place --delete-source` removes the source only *after* the atomic rename succeeds on an extension change.
-- **Path safety.** Literal `Path::exists()` checks run before glob expansion (so `Lecture [01].m4a` never mis-matches). Case-insensitive destination collisions abort before encoding. Recursive scans block path traversal and prune `--out-dir` and leftover `.ffbach.*.tmp.*` files.
+- **Path & disk-space safety.** Literal `Path::exists()` checks run before glob expansion (so `Lecture [01].m4a` never mis-matches). Case-insensitive destination collisions abort before encoding. Pre-flight output size estimation checks destination volume free space before writing (blocking when expected output exceeds available space, warning when headroom is tight; override with `--ignore-disk-space`). Recursive scans block path traversal and prune `--out-dir` and leftover `.ffbach.*.tmp.*` files.
 - **Atomic commits.** Each job writes to `.ffbach.<short_stem>.<pid>.<job_id>.tmp.<ext>` (UTF-8-safe truncation for Windows `MAX_PATH`), verifies non-empty output, then renames atomically, with bounded retries on Windows locks.
 - **No orphan processes.** On `Ctrl+C` / `SIGTERM`, child `ffmpeg` trees are killed via Win32 Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) or Unix process groups (`SIGKILL`), leaving no partial outputs.
 
@@ -396,8 +403,8 @@ Measured with `ffbach 0.1.0` (`--release`) on an AMD Ryzen 7 7735HS (8 cores / 1
 
 | Stage | Highlights | Status |
 |---|---|---|
-| **v0.1.1 (Current)** | Native `Read + Seek` probing, capability cache, Smart Auto Bit Depth, unified `libsoxr` filtergraph, Stream Copy, atomic I/O, Win32 Job Object / Unix process-group lifecycle, LPT + Tail Optimization, DSP filters (`highpass`, `trim-silence`, 1-/2-pass `loudnorm`), built-in & custom presets (`presets` subcommand), `indicatif` TUI, `info` / `info --deep` + `Advisor`, `doctor`, shell completions, CI/CD & prebuilt releases | **Released** |
-| **Querying & Reproducibility** | `--explain` planner rationales, pre-flight disk-space checks, live NDJSON `--events jsonl`, `--where` filtering, `--out-template`, `--preserve-timestamps`, `--eco`/`--background`, static HTML reports, BLAKE3 `--manifest` / `--sync-manifest` | **Next** |
+| **v0.2.0 (Current)** | Native `Read + Seek` probing, capability cache, Smart Auto Bit Depth, unified `libsoxr` filtergraph, Stream Copy, atomic I/O, Win32 Job Object / Unix process-group lifecycle, LPT + Tail Optimization, DSP filters (`highpass`, `trim-silence`, 1-/2-pass `loudnorm`), built-in & custom presets (`presets` subcommand), `--explain` planner rationales, pre-flight disk-space estimation & checks (`--ignore-disk-space`), live `--events jsonl` NDJSON streaming, `indicatif` TUI, `info` / `info --deep` + `Advisor`, `doctor`, shell completions, CI/CD & prebuilt releases | **Released** |
+| **Querying & Reproducibility** | `--where` filtering, `--out-template`, `--preserve-timestamps`, `--eco`/`--background`, live TUI pause/resume, static HTML reports, BLAKE3 `--manifest` / `--sync-manifest` | **Next** |
 | **Native Rust DSP, GUI & Automation** | Intra-file `TimeRange` chunking, **Tauri 2** desktop/Android app, pure-Rust audio forensics & deterministic DSP (`ffbach-dsp`: effective bit depth, fake Hi-Res audit, album loudness, ATH dithering, de-clipping, de-hum), opt-in license-audited CPU ML plugins (`ffbach-ml`), `ffbach verify`, `--trash` + `ffbach undo`, `ffbach.toml` pipelines & `ffbach watch` | Planned |
 
 ## Development

@@ -463,6 +463,61 @@ pub enum PlannedAction {
     SkipUpToDate,
 }
 
+/// Category of an automatic planner decision surfaced by `--explain` and boundary contracts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum DecisionCategory {
+    Action,
+    BitDepth,
+    Resampling,
+    Dithering,
+    Channels,
+    Encoder,
+    Dsp,
+    CoverArt,
+}
+
+impl DecisionCategory {
+    /// Returns a concise lowercase display label for this decision category.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Action => "action",
+            Self::BitDepth => "bit depth",
+            Self::Resampling => "resampling",
+            Self::Dithering => "dithering",
+            Self::Channels => "channels",
+            Self::Encoder => "encoder",
+            Self::Dsp => "dsp",
+            Self::CoverArt => "cover art",
+        }
+    }
+}
+
+/// Structured rationale for a single automatic planner decision (`Owned + Serde`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DecisionNote {
+    pub category: DecisionCategory,
+    /// Concise decision outcome (e.g. `"24-bit (auto)"`, `"libsoxr (precision=28)"`, `"fs::copy"`).
+    pub decision: String,
+    /// Human-readable rationale explaining why this decision was made.
+    pub reason: String,
+}
+
+impl DecisionNote {
+    /// Creates a new [`DecisionNote`].
+    pub fn new(
+        category: DecisionCategory,
+        decision: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            category,
+            decision: decision.into(),
+            reason: reason.into(),
+        }
+    }
+}
+
 /// Self-contained execution plan for a single batch item.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlannedJob {
@@ -476,6 +531,9 @@ pub struct PlannedJob {
     /// Relative scheduling weight for LPT ordering and weighted ETA calculation.
     pub estimated_weight: f64,
     pub warnings: Vec<String>,
+    /// Structured rationale notes explaining automatic planner decisions for this job.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decision_notes: Vec<DecisionNote>,
 }
 
 /// Complete, pre-flight validated execution plan for a batch run.
@@ -601,6 +659,8 @@ mod tests {
         assert_boundary_contract::<ConversionPlan>();
         assert_boundary_contract::<RemuxPlan>();
         assert_boundary_contract::<PlannedAction>();
+        assert_boundary_contract::<DecisionCategory>();
+        assert_boundary_contract::<DecisionNote>();
         assert_boundary_contract::<PlannedJob>();
         assert_boundary_contract::<BatchPlan>();
         assert_boundary_contract::<PlanError>();
@@ -657,6 +717,11 @@ mod tests {
                 delete_source_after: false,
                 estimated_weight: 12.5,
                 warnings: vec![],
+                decision_notes: vec![DecisionNote::new(
+                    DecisionCategory::BitDepth,
+                    "24-bit (auto)",
+                    "preserved 24-bit lossless source at 24-bit precision",
+                )],
             }],
             warnings: vec![],
         };
@@ -665,6 +730,17 @@ mod tests {
         let decoded_plan: BatchPlan =
             serde_json::from_str(&encoded_plan).expect("BatchPlan must deserialize");
         assert_eq!(decoded_plan, plan);
+
+        // Backward-compatible deserialization when `decision_notes` is omitted from JSON.
+        let mut legacy_value =
+            serde_json::to_value(&plan.jobs[0]).expect("PlannedJob must convert to JSON value");
+        legacy_value
+            .as_object_mut()
+            .expect("PlannedJob JSON must be an object")
+            .remove("decision_notes");
+        let legacy_job: PlannedJob = serde_json::from_value(legacy_value)
+            .expect("legacy PlannedJob without decision_notes must deserialize");
+        assert!(legacy_job.decision_notes.is_empty());
 
         let event = BatchEvent::JobProgress {
             job_id: 1,

@@ -85,6 +85,7 @@ async fn e2e_ffmpeg_progress_pipe_streams_monotonic_updates_and_valid_output() {
         delete_source_after: false,
         estimated_weight: 8.0,
         warnings: decision.warnings,
+        decision_notes: decision.decision_notes,
     };
 
     let (tx, mut rx) = mpsc::channel(64);
@@ -268,6 +269,7 @@ async fn e2e_dispatcher_runs_mixed_batch_and_verifies_ffprobe_and_zero_auto_ares
                 delete_source_after: false,
                 estimated_weight: 1.0,
                 warnings: hires_decision.warnings,
+                decision_notes: hires_decision.decision_notes,
             },
             PlannedJob {
                 job_id: 2,
@@ -279,6 +281,7 @@ async fn e2e_dispatcher_runs_mixed_batch_and_verifies_ffprobe_and_zero_auto_ares
                 delete_source_after: false,
                 estimated_weight: 8.0,
                 warnings: long_decision.warnings,
+                decision_notes: long_decision.decision_notes,
             },
             PlannedJob {
                 job_id: 3,
@@ -290,6 +293,7 @@ async fn e2e_dispatcher_runs_mixed_batch_and_verifies_ffprobe_and_zero_auto_ares
                 delete_source_after: false,
                 estimated_weight: 1.0,
                 warnings: copy_decision.warnings,
+                decision_notes: copy_decision.decision_notes,
             },
             PlannedJob {
                 job_id: 4,
@@ -301,6 +305,7 @@ async fn e2e_dispatcher_runs_mixed_batch_and_verifies_ffprobe_and_zero_auto_ares
                 delete_source_after: false,
                 estimated_weight: 1.0,
                 warnings: remux_decision.warnings,
+                decision_notes: remux_decision.decision_notes,
             },
             PlannedJob {
                 job_id: 5,
@@ -312,6 +317,7 @@ async fn e2e_dispatcher_runs_mixed_batch_and_verifies_ffprobe_and_zero_auto_ares
                 delete_source_after: false,
                 estimated_weight: 0.0,
                 warnings: vec![],
+                decision_notes: vec![],
             },
         ],
         warnings: vec![],
@@ -417,6 +423,7 @@ fn make_paced_flac_job(job_id: u64, source: &Path, destination: &Path) -> Planne
         delete_source_after: false,
         estimated_weight: 8.0,
         warnings: vec![],
+        decision_notes: vec![],
     }
 }
 

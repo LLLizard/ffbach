@@ -74,6 +74,7 @@ async fn e2e_atomic_writes_and_failure_preservation() {
         delete_source_after: false,
         estimated_weight: 1.0,
         warnings: copy_decision.warnings,
+        decision_notes: copy_decision.decision_notes,
     };
     let (tx, mut rx) = mpsc::channel(8);
     let outcome = engine
@@ -119,6 +120,7 @@ async fn e2e_atomic_writes_and_failure_preservation() {
         delete_source_after: false,
         estimated_weight: 1.0,
         warnings: remux_decision.warnings,
+        decision_notes: remux_decision.decision_notes,
     };
     let (tx, _rx) = mpsc::channel(8);
     engine
@@ -152,6 +154,7 @@ async fn e2e_atomic_writes_and_failure_preservation() {
         delete_source_after: false,
         estimated_weight: 1.0,
         warnings: convert_decision.warnings,
+        decision_notes: convert_decision.decision_notes,
     };
     let (tx, _rx) = mpsc::channel(8);
     engine
@@ -179,6 +182,7 @@ async fn e2e_atomic_writes_and_failure_preservation() {
         delete_source_after: false,
         estimated_weight: 1.0,
         warnings: vec![],
+        decision_notes: vec![],
     };
     let (tx, _rx) = mpsc::channel(8);
     let err = engine
@@ -432,6 +436,7 @@ async fn rename_atomic_failure_untracks_and_cleans_temp_file() {
         delete_source_after: false,
         estimated_weight: 1.0,
         warnings: vec![],
+        decision_notes: vec![],
     };
 
     let supervisor = Arc::new(ProcessSupervisor::new());
@@ -466,4 +471,164 @@ async fn rename_atomic_failure_untracks_and_cleans_temp_file() {
         leftover_temps.is_empty(),
         "failed rename must leave zero `.ffbach.*.tmp.*` files: {leftover_temps:?}"
     );
+}
+
+#[tokio::test]
+async fn probe_volume_space_resolves_local_and_nested_nonexistent_dirs() {
+    use ffbach_engine::{check_batch_disk_space, probe_volume_space};
+
+    let tmp = TempDir::new().expect("create temp dir");
+    let root_info = probe_volume_space(tmp.path().to_path_buf())
+        .await
+        .expect("probe existing TempDir volume");
+    assert!(!root_info.volume_id.is_empty());
+    assert!(!root_info.mount_point.is_empty());
+    assert!(
+        root_info.available_bytes > 0,
+        "test temp volume must report positive available_bytes: {root_info:?}"
+    );
+    if let Some(total) = root_info.total_bytes {
+        assert!(
+            total >= root_info.available_bytes,
+            "total_bytes ({total}) must be >= available_bytes ({})",
+            root_info.available_bytes
+        );
+    }
+
+    // Non-existent nested path must walk up to the same volume.
+    let nested_nonexistent = tmp
+        .path()
+        .join("not_created_yet")
+        .join("deep")
+        .join("track.flac");
+    let nested_info = probe_volume_space(nested_nonexistent.clone())
+        .await
+        .expect("probe nonexistent nested path volume");
+    assert_eq!(nested_info.volume_id, root_info.volume_id);
+    assert_eq!(nested_info.mount_point, root_info.mount_point);
+
+    // Real batch disk-space check on a tiny synthetic job reports Ok on the host volume.
+    let suite = shared_e2e_suite();
+    let prober = LocalAudioProber::new();
+    let probe = prober
+        .probe(&IoEndpoint::local_path(&suite.wav_16b_44k1_stereo))
+        .await
+        .expect("probe fixture");
+    let plan = ffbach_core::BatchPlan {
+        jobs: vec![PlannedJob {
+            job_id: 1,
+            source: IoEndpoint::local_path(&suite.wav_16b_44k1_stereo),
+            destination: IoEndpoint::local_path(&nested_nonexistent),
+            probe,
+            action: PlannedAction::StreamCopyFile,
+            in_place: false,
+            delete_source_after: false,
+            estimated_weight: 2.0,
+            warnings: vec![],
+            decision_notes: vec![],
+        }],
+        warnings: vec![],
+    };
+    let outcome = check_batch_disk_space(&plan, CancellationToken::new())
+        .await
+        .expect("check_batch_disk_space");
+    assert!(outcome.probe_warnings.is_empty());
+    assert_eq!(outcome.report.volumes.len(), 1);
+    assert_eq!(
+        outcome.report.volumes[0].volume.volume_id,
+        root_info.volume_id
+    );
+    assert_eq!(outcome.report.status, ffbach_core::DiskSpaceStatus::Ok);
+}
+
+#[tokio::test]
+async fn estimated_size_bounds_cover_real_ffmpeg_outputs() {
+    use ffbach_core::{BitDepthMode, estimate_job_size};
+
+    let suite = shared_e2e_suite();
+    let prober = LocalAudioProber::new();
+    let probe = prober
+        .probe(&IoEndpoint::local_path(&suite.wav_16b_44k1_stereo))
+        .await
+        .expect("probe fixture");
+
+    let out_dir = TempDir::new().expect("create output dir");
+    let engine = FfmpegAudioEngine::new();
+    let caps = PlannerCapabilities::default();
+
+    let cases: &[(&str, TargetFormat, BitDepthMode, Option<u32>)] = &[
+        (
+            "out_wav16.wav",
+            TargetFormat::Wav,
+            BitDepthMode::Bits16,
+            None,
+        ),
+        (
+            "out_wav24.wav",
+            TargetFormat::Wav,
+            BitDepthMode::Bits24,
+            None,
+        ),
+        (
+            "out_wav32f.wav",
+            TargetFormat::Wav,
+            BitDepthMode::Float32,
+            None,
+        ),
+        ("out.flac", TargetFormat::Flac, BitDepthMode::Auto, None),
+        ("out_alac.m4a", TargetFormat::Alac, BitDepthMode::Auto, None),
+        (
+            "out_aac.m4a",
+            TargetFormat::Aac,
+            BitDepthMode::Auto,
+            Some(192),
+        ),
+        ("out.mp3", TargetFormat::Mp3, BitDepthMode::Auto, Some(192)),
+        (
+            "out.opus",
+            TargetFormat::Opus,
+            BitDepthMode::Auto,
+            Some(128),
+        ),
+    ];
+
+    for (idx, &(filename, format, bit_depth, bitrate_kbps)) in cases.iter().enumerate() {
+        let mut cfg = JobConfig::default();
+        cfg.format = format;
+        cfg.bit_depth = bit_depth;
+        cfg.bitrate_kbps = bitrate_kbps;
+
+        let decision = plan_action(&probe, &cfg, caps).expect("plan action");
+        let dst = out_dir.path().join(filename);
+        let job = PlannedJob {
+            job_id: (idx as u64) + 1,
+            source: IoEndpoint::local_path(&suite.wav_16b_44k1_stereo),
+            destination: IoEndpoint::local_path(&dst),
+            probe: probe.clone(),
+            action: decision.action,
+            in_place: false,
+            delete_source_after: false,
+            estimated_weight: 2.0,
+            warnings: vec![],
+            decision_notes: vec![],
+        };
+
+        let est = estimate_job_size(&job);
+        assert!(!est.used_fallback, "{filename} has known probe duration");
+
+        let (tx, _rx) = mpsc::channel(16);
+        let outcome = engine
+            .execute_job(&job, None, CancellationToken::new(), tx)
+            .await
+            .unwrap_or_else(|err| panic!("execute {filename} failed: {err}"));
+        let actual = outcome.output_bytes.expect("output_bytes must be reported");
+
+        assert!(
+            actual >= est.size.min_bytes && actual <= est.size.max_bytes,
+            "{filename}: actual {actual} bytes outside estimated [{}, {}] (expected {})",
+            est.size.min_bytes,
+            est.size.max_bytes,
+            est.size.expected_bytes
+        );
+    }
 }

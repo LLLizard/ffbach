@@ -5,6 +5,13 @@ All notable changes to `ffbach` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2027-01-01
+
+### Added
+- **Explainable planner (`--explain`):** prints structured, grouped rationales for automatic planner decisions (Stream Copy/remux vs. re-encode, Smart Auto Bit Depth, channel routing, `libsoxr` resampling, `triangular_hp` dithering, DSP stages, and cover art) on `stdout` for `--dry-run` and `stderr` during live runs, honoring `-q/--quiet`, `NO_COLOR`, and `CLICOLOR_FORCE`. Exposed in `ffbach-core` via `DecisionCategory`, `DecisionNote`, `PlannedJob::decision_notes`, and `explain::group_decision_notes`.
+- **Pre-flight disk-space check & output size estimation:** estimates min/expected/max output size per job (`ffbach-core::estimate`) and queries destination OS volume free space (`GetDiskFreeSpaceExW` on Windows, `statvfs` on Unix via `ffbach-engine::disk`) before encoding begins — blocking when expected output exceeds available space, warning when worst-case headroom is tight, showing estimated output size in `--dry-run`, and supporting explicit override via `--ignore-disk-space`.
+- **Live NDJSON event streaming (`--events jsonl`):** streams compact, line-flushed, ANSI-free NDJSON (`schema_version = 1`) for every `BatchEvent` and final `BatchSummary` on `stdout`, automatically disabling `indicatif` TUI bars and handling downstream `BrokenPipe` cleanly (conflicts with `--dry-run`). Exposed in `ffbach-core::events` (`EventRecord`, `EventPayload`, `EVENT_STREAM_SCHEMA_VERSION`).
+
 ## [0.1.1] - 2026-12-30
 
 ### Added
@@ -64,5 +71,6 @@ Initial public release of `ffbach`, a high-performance batch audio converter, in
 - Dual-licensed under `MIT OR Apache-2.0`, published under the canonical `ffbach` crate name with `cargo-binstall` metadata.
 - Prebuilt release archives for Windows (`x86_64-pc-windows-msvc`) and Linux (`x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`) with `SHA256SUMS.txt` checksums, `CHANGELOG.md`, and bundled shell completions (LF-normalized for Unix shells).
 
+[0.2.0]: https://github.com/LLLizard/ffbach/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/LLLizard/ffbach/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/LLLizard/ffbach/releases/tag/v0.1.0

@@ -2,10 +2,11 @@
 
 use std::env;
 use std::ffi::OsStr;
+use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
 use console::Term;
-use ffbach_core::BatchEvent;
+use ffbach_core::{BatchEvent, format_batch_event_jsonl};
 use ffbach_engine::DebugLog;
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use owo_colors::OwoColorize;
@@ -26,7 +27,7 @@ const MAX_WORKER_BARS: usize = 16;
 /// Fixed integer scale for the global `indicatif` progress bar (`100.00%` -> `10_000`).
 const GLOBAL_BAR_SCALE: u64 = 10_000;
 
-/// Active output rendering mode selected from `--quiet` and TTY detection.
+/// Active output rendering mode selected from `--quiet`, `--events jsonl`, and TTY detection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputMode {
     /// Interactive terminal: `indicatif` `MultiProgress` (~10 FPS) and scrolling per-file status
@@ -37,6 +38,9 @@ pub enum OutputMode {
     Linear,
     /// `--quiet`: suppress bars, linear logs, warnings, and summary (errors only).
     Quiet,
+    /// `--events jsonl`: stream single-line NDJSON records on `stdout` while auto-disabling TUI
+    /// bars and redundant linear status logs on `stderr`.
+    Jsonl,
 }
 
 /// Slot allocation for active worker lines truncated to current terminal height.
@@ -46,9 +50,18 @@ pub struct WorkerSlotLayout {
     pub overflow_count: usize,
 }
 
-/// Selects the active [`OutputMode`] from `--quiet` and `stderr.is_terminal()`.
-pub const fn detect_output_mode(quiet: bool, stderr_is_tty: bool) -> OutputMode {
-    if quiet {
+/// Selects the active [`OutputMode`] from `--quiet`, `--events jsonl`, and `stderr.is_terminal()`.
+///
+/// `--events jsonl` takes precedence over both TTY and `--quiet` so progress bars are always
+/// disabled and NDJSON output continues streaming on `stdout`.
+pub const fn detect_output_mode(
+    quiet: bool,
+    events_jsonl: bool,
+    stderr_is_tty: bool,
+) -> OutputMode {
+    if events_jsonl {
+        OutputMode::Jsonl
+    } else if quiet {
         OutputMode::Quiet
     } else if stderr_is_tty {
         OutputMode::Tty
@@ -242,7 +255,8 @@ impl TtyUi {
 }
 
 /// Consumes engine [`BatchEvent`] and [`DebugLog`] streams, driving either the ~10 FPS `indicatif`
-/// TTY renderer, clean non-TTY linear logs, or `--quiet` silence.
+/// TTY renderer, clean non-TTY linear logs, `--quiet` silence, or live `--events jsonl` NDJSON
+/// streaming on `stdout`.
 pub struct BatchReporter {
     mode: OutputMode,
     use_color_stderr: bool,
@@ -250,6 +264,8 @@ pub struct BatchReporter {
     debug_enabled: bool,
     suppress_libsoxr_job_warnings: bool,
     tty: Option<TtyUi>,
+    jsonl_writer: Option<Box<dyn Write + Send>>,
+    jsonl_closed: bool,
 }
 
 impl BatchReporter {
@@ -263,7 +279,11 @@ impl BatchReporter {
     ) -> Self {
         let tty = match mode {
             OutputMode::Tty => Some(TtyUi::new(use_color_stderr)),
-            OutputMode::Linear | OutputMode::Quiet => None,
+            OutputMode::Linear | OutputMode::Quiet | OutputMode::Jsonl => None,
+        };
+        let jsonl_writer: Option<Box<dyn Write + Send>> = match mode {
+            OutputMode::Jsonl => Some(Box::new(io::stdout())),
+            OutputMode::Tty | OutputMode::Linear | OutputMode::Quiet => None,
         };
         Self {
             mode,
@@ -272,7 +292,17 @@ impl BatchReporter {
             debug_enabled,
             suppress_libsoxr_job_warnings,
             tty,
+            jsonl_writer,
+            jsonl_closed: false,
         }
+    }
+
+    /// Replaces the NDJSON output sink (intended for deterministic unit testing).
+    #[cfg(test)]
+    pub(crate) fn with_jsonl_writer(mut self, writer: Box<dyn Write + Send>) -> Self {
+        self.jsonl_writer = Some(writer);
+        self.jsonl_closed = false;
+        self
     }
 
     /// Drains all runtime events until completion and returns the total real audio duration
@@ -342,6 +372,10 @@ impl BatchReporter {
 
     fn handle_event(&mut self, event: &BatchEvent, elapsed: Duration) {
         self.telemetry.on_event(event, elapsed);
+        if self.mode == OutputMode::Jsonl {
+            self.emit_jsonl_event(event);
+            return;
+        }
         let indent = self.mode == OutputMode::Tty;
         let use_color = self.use_color_stderr;
 
@@ -419,9 +453,31 @@ impl BatchReporter {
         }
     }
 
+    fn emit_jsonl_event(&mut self, event: &BatchEvent) {
+        if self.jsonl_closed {
+            return;
+        }
+        let Ok(mut line) = format_batch_event_jsonl(event) else {
+            return;
+        };
+        line.push('\n');
+        let Some(writer) = self.jsonl_writer.as_mut() else {
+            return;
+        };
+        if let Err(err) = writer
+            .write_all(line.as_bytes())
+            .and_then(|()| writer.flush())
+        {
+            self.jsonl_closed = true;
+            if err.kind() != io::ErrorKind::BrokenPipe {
+                eprintln!("warning: failed to write NDJSON event to stdout: {err}");
+            }
+        }
+    }
+
     /// Emits per-file live completion/skip status lines to `stderr` in both `Tty` (scrolling above
     /// progress bars) and `Linear` modes, keeping `stdout` clean for final batch summaries and
-    /// future `--events jsonl`.
+    /// `--events jsonl`.
     fn emit_log_line(&self, line: &str) {
         match self.mode {
             OutputMode::Tty => {
@@ -432,7 +488,7 @@ impl BatchReporter {
             OutputMode::Linear => {
                 eprintln!("{line}");
             }
-            OutputMode::Quiet => {}
+            OutputMode::Quiet | OutputMode::Jsonl => {}
         }
     }
 
@@ -443,7 +499,7 @@ impl BatchReporter {
                     tty.println(line);
                 }
             }
-            OutputMode::Linear | OutputMode::Quiet => {
+            OutputMode::Linear | OutputMode::Quiet | OutputMode::Jsonl => {
                 eprintln!("{line}");
             }
         }
@@ -620,10 +676,10 @@ mod tests {
 
     #[test]
     fn output_mode_and_terminal_height_truncation() {
-        assert_eq!(detect_output_mode(false, true), OutputMode::Tty);
-        assert_eq!(detect_output_mode(false, false), OutputMode::Linear);
-        assert_eq!(detect_output_mode(true, true), OutputMode::Quiet);
-        assert_eq!(detect_output_mode(true, false), OutputMode::Quiet);
+        assert_eq!(detect_output_mode(false, false, true), OutputMode::Tty);
+        assert_eq!(detect_output_mode(false, false, false), OutputMode::Linear);
+        assert_eq!(detect_output_mode(true, false, true), OutputMode::Quiet);
+        assert_eq!(detect_output_mode(true, false, false), OutputMode::Quiet);
 
         // Very short terminal (<= 3 rows): fold all active workers into overflow.
         assert_eq!(max_visible_worker_bars(3), 0);
@@ -708,5 +764,158 @@ mod tests {
         );
         assert!(p2_line.contains("[FLAC 48k P2/2]"));
         assert!(p2_line.contains("78%"));
+    }
+
+    #[test]
+    fn output_mode_jsonl_auto_disables_tty_and_survives_quiet() {
+        assert_eq!(detect_output_mode(false, true, true), OutputMode::Jsonl);
+        assert_eq!(detect_output_mode(false, true, false), OutputMode::Jsonl);
+        assert_eq!(detect_output_mode(true, true, true), OutputMode::Jsonl);
+        assert_eq!(detect_output_mode(true, true, false), OutputMode::Jsonl);
+    }
+
+    #[tokio::test]
+    async fn batch_reporter_jsonl_streams_flushed_events_and_handles_broken_pipe() {
+        use std::sync::{Arc, Mutex};
+
+        use ffbach_core::{
+            BatchPlan, BatchSummary, EVENT_STREAM_SCHEMA_VERSION, EventPayload, IoEndpoint,
+            parse_event_jsonl_line,
+        };
+
+        #[derive(Clone, Default)]
+        struct SharedBuf {
+            inner: Arc<Mutex<(Vec<u8>, usize)>>,
+        }
+
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let mut guard = self.inner.lock().unwrap();
+                guard.0.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                let mut guard = self.inner.lock().unwrap();
+                guard.1 += 1;
+                Ok(())
+            }
+        }
+
+        let buf = SharedBuf::default();
+        let empty_plan = BatchPlan {
+            jobs: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let telemetry = BatchTelemetry::from_plan(&empty_plan, &[], None);
+        let reporter = BatchReporter::new(OutputMode::Jsonl, true, telemetry, false, false)
+            .with_jsonl_writer(Box::new(buf.clone()));
+        assert!(reporter.tty.is_none(), "Jsonl mode must disable TTY UI");
+
+        let (tx, rx) = mpsc::channel::<BatchEvent>(16);
+        let (_dtx, drx) = mpsc::unbounded_channel::<DebugLog>();
+        let handle = tokio::spawn(reporter.run(rx, drx));
+
+        let expected = vec![
+            BatchEvent::BatchStarted {
+                total_jobs: 2,
+                total_weight: 10.0,
+            },
+            BatchEvent::JobStarted {
+                job_id: 1,
+                source: IoEndpoint::local_path("in/a.wav"),
+                destination: IoEndpoint::local_path("out/a.flac"),
+            },
+            BatchEvent::JobProgress {
+                job_id: 1,
+                pass: 1,
+                out_time_secs: 2.5,
+                speed: Some(32.0),
+            },
+            BatchEvent::JobCompleted {
+                job_id: 1,
+                elapsed_secs: 0.2,
+                output_bytes: Some(4096),
+            },
+            BatchEvent::JobSkipped {
+                job_id: 2,
+                reason: "destination already exists".to_string(),
+            },
+            BatchEvent::BatchFinished {
+                summary: BatchSummary {
+                    total: 2,
+                    converted: 1,
+                    stream_copied: 0,
+                    skipped: 1,
+                    failed: 0,
+                    elapsed_secs: 0.25,
+                    input_bytes: 8192,
+                    output_bytes: 4096,
+                },
+            },
+        ];
+
+        for ev in &expected {
+            tx.send(ev.clone()).await.unwrap();
+        }
+        drop(tx);
+        drop(_dtx);
+        handle.await.unwrap();
+
+        let (raw_bytes, flush_count) = {
+            let guard = buf.inner.lock().unwrap();
+            (guard.0.clone(), guard.1)
+        };
+        assert_eq!(
+            flush_count,
+            expected.len(),
+            "each NDJSON event must flush immediately"
+        );
+
+        let text = String::from_utf8(raw_bytes).expect("NDJSON output must be UTF-8");
+        assert!(!text.contains("\x1b["), "NDJSON must contain zero ANSI");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), expected.len());
+
+        for (line, orig) in lines.iter().zip(&expected) {
+            let parsed = parse_event_jsonl_line(line).expect("each line must parse as EventRecord");
+            assert_eq!(parsed.schema_version, EVENT_STREAM_SCHEMA_VERSION);
+            assert_eq!(&parsed.to_batch_event(), orig);
+        }
+
+        let last = parse_event_jsonl_line(lines.last().unwrap()).unwrap();
+        assert!(matches!(last.payload, EventPayload::BatchFinished { .. }));
+
+        // BrokenPipe on stdout must stop cleanly without panicking.
+        struct BrokenPipeWriter;
+        impl Write for BrokenPipeWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed pipe"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let telemetry_bp = BatchTelemetry::from_plan(&empty_plan, &[], None);
+        let reporter_bp = BatchReporter::new(OutputMode::Jsonl, false, telemetry_bp, false, false)
+            .with_jsonl_writer(Box::new(BrokenPipeWriter));
+        let (tx2, rx2) = mpsc::channel::<BatchEvent>(4);
+        let (_dtx2, drx2) = mpsc::unbounded_channel::<DebugLog>();
+        let handle2 = tokio::spawn(reporter_bp.run(rx2, drx2));
+        tx2.send(BatchEvent::BatchStarted {
+            total_jobs: 1,
+            total_weight: 1.0,
+        })
+        .await
+        .unwrap();
+        tx2.send(BatchEvent::BatchFinished {
+            summary: BatchSummary::default(),
+        })
+        .await
+        .unwrap();
+        drop(tx2);
+        drop(_dtx2);
+        handle2.await.expect("BrokenPipe must not panic reporter");
     }
 }

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::env;
 use std::io::IsTerminal;
 use std::num::NonZeroUsize;
@@ -6,26 +7,29 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use ffbach_core::{
-    AudioProbe, BatchEvent, BatchInput, BatchPlan, CaseSensitivity, ConversionPlan, IoEndpoint,
-    PlannedAction, PlannedJob, PlannerCapabilities, SampleFormat, endpoints_equivalent, plan_batch,
+    AudioProbe, BatchEvent, BatchInput, BatchPlan, CaseSensitivity, ConversionPlan,
+    DiskSpaceReport, ExplainActionKind, IoEndpoint, PlannedAction, PlannedJob, PlannerCapabilities,
+    SampleFormat, endpoints_equivalent, estimate_batch_size, group_decision_notes, plan_batch,
     resolve_destination_path,
 };
 use ffbach_engine::{
-    AudioProber, BatchDispatcher, CapabilityError, DebugLog, DiscoveryOptions, DispatcherConfig,
-    EngineError, FfmpegAudioEngine, FfmpegCapabilityCache, LocalAudioProber, PreBatchFailure,
-    PresetLoadError, ProcessSupervisor, ShutdownController, build_ffmpeg_args,
-    build_loudnorm_pass1_args, detect_logical_cores, discover_inputs_with_report,
-    format_ffmpeg_command, inspect_destination_states, load_preset_catalog, probe_endpoints,
+    AudioProber, BatchDispatcher, CapabilityError, DebugLog, DiscoveryOptions,
+    DiskSpaceCheckOutcome, DiskSpaceError, DispatcherConfig, EngineError, FfmpegAudioEngine,
+    FfmpegCapabilityCache, LocalAudioProber, PreBatchFailure, PresetLoadError, ProcessSupervisor,
+    ShutdownController, build_ffmpeg_args, build_loudnorm_pass1_args, check_batch_disk_space,
+    detect_logical_cores, discover_inputs_with_report, format_ffmpeg_command,
+    inspect_destination_states, load_preset_catalog, probe_endpoints,
 };
+use owo_colors::OwoColorize;
 use tokio::sync::mpsc;
 
-use crate::args::ConvertArgs;
+use crate::args::{ConvertArgs, EventsFormatArg};
 use crate::cmd::{
     FileErrorEntry, INTERRUPTED_EXIT_CODE, ResolveInputsError, absolutize_path, display_endpoint,
     format_empty_discovery_message, format_ffmpeg_not_found_error, format_plan_error,
     format_probe_error, print_errors, resolve_raw_inputs,
 };
-use crate::telemetry::{BatchTelemetry, format_final_summary};
+use crate::telemetry::{BatchTelemetry, format_bytes, format_final_summary};
 use crate::ui::{
     BatchReporter, OutputMode, clean_engine_error, detect_output_mode,
     is_redundant_libsoxr_warning, should_use_color,
@@ -283,11 +287,44 @@ pub(crate) async fn run_convert(args: ConvertArgs) -> ExitCode {
     };
 
     let skip_counts = SkipBreakdown::from_plan(&plan, case_sensitivity);
+    let use_color_stderr = should_use_color(std::io::stderr().is_terminal());
+    let use_color_stdout = should_use_color(std::io::stdout().is_terminal());
 
     if config.dry_run {
+        let dry_run_disk = if args.ignore_disk_space || plan.jobs.is_empty() {
+            None
+        } else {
+            match check_batch_disk_space(&plan, shutdown.token()).await {
+                Ok(outcome) => Some(outcome),
+                Err(DiskSpaceError::Cancelled) => {
+                    eprintln!("Interrupted: cancelled before conversion started.");
+                    return ExitCode::from(INTERRUPTED_EXIT_CODE);
+                }
+                Err(err) => {
+                    if !args.quiet {
+                        eprintln!("warning: pre-flight disk-space check failed: {err}");
+                    }
+                    None
+                }
+            }
+        };
+
         if !args.quiet {
             for warning in &plan.warnings {
                 eprintln!("warning: {warning}");
+            }
+            if let Some(outcome) = &dry_run_disk {
+                match evaluate_disk_space_gate(outcome, false) {
+                    DiskSpaceGateAction::Proceed => {}
+                    DiskSpaceGateAction::Warn(warnings) => {
+                        for warning in warnings {
+                            eprintln!("warning: {warning}");
+                        }
+                    }
+                    DiskSpaceGateAction::Block(message) => {
+                        eprintln!("warning: {message}");
+                    }
+                }
             }
         }
         for job in &plan.jobs {
@@ -334,10 +371,22 @@ pub(crate) async fn run_convert(args: ConvertArgs) -> ExitCode {
                 "{}",
                 format_dry_run_plan(&plan, preflight_failures.len(), cwd.as_deref())
             );
+            if let Some(est_line) = format_dry_run_size_estimate(
+                &plan,
+                dry_run_disk.as_ref().map(|outcome| &outcome.report),
+            ) {
+                print!("{est_line}");
+            }
 
             let total_skipped = skip_counts.existing + skip_counts.up_to_date;
             if let Some(hint) = format_skip_hint(skip_counts, total_skipped) {
                 println!("{hint}");
+            }
+            if args.explain {
+                print!(
+                    "{}",
+                    format_plan_explanation(&plan, cwd.as_deref(), use_color_stdout)
+                );
             }
         }
 
@@ -360,6 +409,55 @@ pub(crate) async fn run_convert(args: ConvertArgs) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    if args.ignore_disk_space {
+        if args.debug {
+            eprintln!("[debug] skipping pre-flight disk-space check (--ignore-disk-space)");
+        }
+    } else if !plan.jobs.is_empty() {
+        match check_batch_disk_space(&plan, shutdown.token()).await {
+            Ok(outcome) => {
+                if args.debug {
+                    for vol in &outcome.report.volumes {
+                        eprintln!(
+                            "[debug] disk space: mount={} id={} jobs={} est={}..{} (expected {}) avail={} status={:?}",
+                            vol.volume.mount_point,
+                            vol.volume.volume_id,
+                            vol.job_count,
+                            format_bytes(vol.estimated.min_bytes),
+                            format_bytes(vol.estimated.max_bytes),
+                            format_bytes(vol.estimated.expected_bytes),
+                            format_bytes(vol.volume.available_bytes),
+                            vol.status,
+                        );
+                    }
+                }
+                match evaluate_disk_space_gate(&outcome, false) {
+                    DiskSpaceGateAction::Proceed => {}
+                    DiskSpaceGateAction::Warn(warnings) => {
+                        if !args.quiet {
+                            for warning in warnings {
+                                eprintln!("warning: {warning}");
+                            }
+                        }
+                    }
+                    DiskSpaceGateAction::Block(message) => {
+                        eprintln!("error: {message}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            Err(DiskSpaceError::Cancelled) => {
+                eprintln!("Interrupted: cancelled before conversion started.");
+                return ExitCode::from(INTERRUPTED_EXIT_CODE);
+            }
+            Err(err) => {
+                if !args.quiet {
+                    eprintln!("warning: pre-flight disk-space check failed: {err}");
+                }
+            }
+        }
+    }
+
     let (debug_tx, debug_rx) = mpsc::unbounded_channel::<DebugLog>();
     let mut engine = FfmpegAudioEngine::with_binary(&cap_lookup.fingerprint.absolute_path)
         .with_process_supervisor(supervisor)
@@ -376,9 +474,14 @@ pub(crate) async fn run_convert(args: ConvertArgs) -> ExitCode {
     let dispatcher_cfg = DispatcherConfig::new().with_jobs(args.jobs.map(NonZeroUsize::get));
     let dispatcher = BatchDispatcher::new(Arc::new(engine), dispatcher_cfg);
 
-    let output_mode = detect_output_mode(args.quiet, std::io::stderr().is_terminal());
-    let use_color_stderr = should_use_color(std::io::stderr().is_terminal());
-    let use_color_stdout = should_use_color(std::io::stdout().is_terminal());
+    let events_jsonl = matches!(args.events, Some(EventsFormatArg::Jsonl));
+    let output_mode = detect_output_mode(args.quiet, events_jsonl, std::io::stderr().is_terminal());
+    if args.explain && !args.quiet {
+        eprint!(
+            "{}",
+            format_plan_explanation(&plan, cwd.as_deref(), use_color_stderr)
+        );
+    }
     let telemetry = BatchTelemetry::from_plan(&plan, &preflight_failures, cwd.as_deref());
 
     let (event_tx, event_rx) = mpsc::channel::<BatchEvent>(128);
@@ -411,7 +514,7 @@ pub(crate) async fn run_convert(args: ConvertArgs) -> ExitCode {
         .collect();
 
     let summary = &report.summary;
-    if output_mode != OutputMode::Quiet {
+    if output_mode != OutputMode::Quiet && output_mode != OutputMode::Jsonl {
         print!(
             "{}",
             format_final_summary(summary, completed_audio_secs, use_color_stdout)
@@ -567,6 +670,228 @@ pub(super) fn format_dry_run_plan(
         "Dry run summary: {convert_count} convert, {copy_count} stream-copy, {skip_count} skip, {failed_count} failed (no files written)"
     );
     out
+}
+
+/// Maximum number of representative file paths listed inline for a grouped `--explain` entry.
+const MAX_EXPLAIN_SAMPLE_FILES: usize = 3;
+
+pub(super) fn format_plan_explanation(
+    plan: &BatchPlan,
+    cwd: Option<&Path>,
+    use_color: bool,
+) -> String {
+    use std::fmt::Write;
+
+    let groups = group_decision_notes(&plan.jobs);
+    if groups.is_empty() {
+        return String::new();
+    }
+
+    let jobs_by_id: HashMap<u64, &PlannedJob> =
+        plan.jobs.iter().map(|job| (job.job_id, job)).collect();
+
+    let mut out = String::new();
+    if use_color {
+        let _ = writeln!(out, "{}", "Planner explanation:".bold());
+    } else {
+        let _ = writeln!(out, "Planner explanation:");
+    }
+
+    for group in groups {
+        let raw_tag = format!("[{:<11}]", group.action_kind.tag());
+        let styled_tag = if use_color {
+            match group.action_kind {
+                ExplainActionKind::Convert => raw_tag.green().bold().to_string(),
+                ExplainActionKind::StreamCopyFile | ExplainActionKind::StreamCopyRemux => {
+                    raw_tag.cyan().bold().to_string()
+                }
+                ExplainActionKind::SkipExisting | ExplainActionKind::SkipUpToDate => {
+                    raw_tag.yellow().bold().to_string()
+                }
+                _ => raw_tag.bold().to_string(),
+            }
+        } else {
+            raw_tag
+        };
+
+        if group.job_ids.len() == 1
+            && let Some(job) = jobs_by_id.get(&group.job_ids[0])
+        {
+            let src = display_endpoint(&job.source, cwd);
+            let dst = display_endpoint(&job.destination, cwd);
+            let _ = writeln!(out, "  {styled_tag} {src} -> {dst}");
+        } else {
+            let mut samples: Vec<String> = group
+                .job_ids
+                .iter()
+                .take(MAX_EXPLAIN_SAMPLE_FILES)
+                .filter_map(|id| jobs_by_id.get(id))
+                .map(|job| display_endpoint(&job.source, cwd))
+                .collect();
+            let extra = group.job_ids.len().saturating_sub(samples.len());
+            if extra > 0 {
+                samples.push(format!("+{extra} more"));
+            }
+            let _ = writeln!(
+                out,
+                "  {styled_tag} {} files ({})",
+                group.job_ids.len(),
+                samples.join(", ")
+            );
+        }
+
+        for note in &group.notes {
+            let label = format!("{}:", note.category.label());
+            let padded_label = format!("{label:<11}");
+            if use_color {
+                let _ = writeln!(
+                    out,
+                    "    - {} {} — {}",
+                    padded_label.dimmed(),
+                    note.decision.bold(),
+                    note.reason
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "    - {padded_label} {} — {}",
+                    note.decision, note.reason
+                );
+            }
+        }
+    }
+
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum DiskSpaceGateAction {
+    Proceed,
+    Warn(Vec<String>),
+    Block(String),
+}
+
+fn format_estimated_range(min_bytes: u64, expected_bytes: u64, max_bytes: u64) -> String {
+    if min_bytes == max_bytes {
+        format_bytes(expected_bytes)
+    } else {
+        format!(
+            "~{} (range {} - {})",
+            format_bytes(expected_bytes),
+            format_bytes(min_bytes),
+            format_bytes(max_bytes)
+        )
+    }
+}
+
+pub(super) fn evaluate_disk_space_gate(
+    outcome: &DiskSpaceCheckOutcome,
+    ignore_disk_space: bool,
+) -> DiskSpaceGateAction {
+    if outcome.report.has_insufficient() {
+        let mut lines = Vec::new();
+        for vol in outcome.report.insufficient_volumes() {
+            let range = format_estimated_range(
+                vol.estimated.min_bytes,
+                vol.estimated.expected_bytes,
+                vol.estimated.max_bytes,
+            );
+            lines.push(format!(
+                "insufficient disk space on '{}' ({} file(s)): estimated output {range}, available {} (short by ~{})",
+                vol.volume.mount_point,
+                vol.job_count,
+                format_bytes(vol.volume.available_bytes),
+                format_bytes(vol.shortfall_bytes),
+            ));
+        }
+
+        if ignore_disk_space {
+            let mut warnings = outcome.probe_warnings.clone();
+            for line in lines {
+                warnings.push(format!(
+                    "{line}; proceeding because --ignore-disk-space was set"
+                ));
+            }
+            return DiskSpaceGateAction::Warn(warnings);
+        }
+
+        lines.push(
+            "hint: free up space, choose another --out-dir, or pass --ignore-disk-space to override."
+                .to_string(),
+        );
+        return DiskSpaceGateAction::Block(lines.join("\n"));
+    }
+
+    let mut warnings = outcome.probe_warnings.clone();
+    for vol in outcome.report.tight_volumes() {
+        warnings.push(format!(
+            "tight disk space on '{}': estimated output ~{} (worst-case up to {}), available {}",
+            vol.volume.mount_point,
+            format_bytes(vol.estimated.expected_bytes),
+            format_bytes(vol.estimated.max_bytes),
+            format_bytes(vol.volume.available_bytes),
+        ));
+    }
+
+    if warnings.is_empty() {
+        DiskSpaceGateAction::Proceed
+    } else {
+        DiskSpaceGateAction::Warn(warnings)
+    }
+}
+
+pub(super) fn format_dry_run_size_estimate(
+    plan: &BatchPlan,
+    disk_report: Option<&DiskSpaceReport>,
+) -> Option<String> {
+    let est = estimate_batch_size(&plan.jobs);
+    if est.active_jobs == 0 {
+        return None;
+    }
+
+    let mut line = format!(
+        "Estimated output: {}",
+        format_estimated_range(
+            est.total.min_bytes,
+            est.total.expected_bytes,
+            est.total.max_bytes,
+        )
+    );
+    if est.fallback_jobs > 0 {
+        line.push_str(&format!(
+            " [approximate: {} file(s) missing duration]",
+            est.fallback_jobs
+        ));
+    }
+
+    if let Some(report) = disk_report {
+        match report.volumes.as_slice() {
+            [] => {}
+            [single] => {
+                line.push_str(&format!(
+                    ", available: {} on {}",
+                    format_bytes(single.volume.available_bytes),
+                    single.volume.mount_point
+                ));
+            }
+            many => {
+                let parts: Vec<String> = many
+                    .iter()
+                    .map(|v| {
+                        format!(
+                            "{}: {} free",
+                            v.volume.mount_point,
+                            format_bytes(v.volume.available_bytes)
+                        )
+                    })
+                    .collect();
+                line.push_str(&format!(" ({})", parts.join("; ")));
+            }
+        }
+    }
+
+    line.push('\n');
+    Some(line)
 }
 
 pub(super) fn format_skip_hint(counts: SkipBreakdown, reported_skipped: usize) -> Option<String> {

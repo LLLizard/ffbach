@@ -79,6 +79,7 @@ fn make_paced_flac_job(job_id: u64, source: &Path, destination: &Path) -> Planne
         delete_source_after: false,
         estimated_weight: 15.0,
         warnings: vec![],
+        decision_notes: vec![],
     }
 }
 
@@ -106,6 +107,7 @@ fn make_fast_flac_job(job_id: u64, source: &Path, destination: &Path) -> Planned
         delete_source_after: false,
         estimated_weight: 1.0,
         warnings: vec![],
+        decision_notes: vec![],
     }
 }
 
@@ -505,6 +507,7 @@ async fn e2e_stream_copy_cancel_removes_tmp() {
         delete_source_after: false,
         estimated_weight: 15.0,
         warnings: vec![],
+        decision_notes: vec![],
     };
 
     let cancel = CancellationToken::new();

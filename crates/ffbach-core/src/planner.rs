@@ -6,19 +6,24 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::contracts::{
-    AudioProbe, BatchPlan, ChannelMode, ConflictPolicy, ConversionPlan, DestinationState,
-    IoEndpoint, JobConfig, PlanError, PlannedAction, PlannedJob, RemuxPlan, TargetFormat,
+    AudioProbe, BatchPlan, ChannelMode, ConflictPolicy, ConversionPlan, DecisionCategory,
+    DecisionNote, DestinationState, IoEndpoint, JobConfig, PlanError, PlannedAction, PlannedJob,
+    RemuxPlan, TargetFormat,
 };
 use crate::dsp::{
     PlannerCapabilities, format_supports_cover, plan_conversion, resolve_cover_policy,
 };
+use crate::explain::format_rate_khz;
 use crate::paths::{CaseSensitivity, endpoints_equivalent, normalize_endpoint_key};
 
-/// Result of [`plan_action`]: the decided [`PlannedAction`] plus any planner warnings.
+/// Result of [`plan_action`]: the decided [`PlannedAction`], planner warnings, and structured
+/// [`DecisionNote`] rationales.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlannedDecision {
     pub action: PlannedAction,
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decision_notes: Vec<DecisionNote>,
 }
 
 /// Single probed source/destination pair supplied to [`plan_batch`].
@@ -130,10 +135,28 @@ pub fn plan_batch(
             action,
             PlannedAction::SkipExisting | PlannedAction::SkipUpToDate
         );
-        let warnings = if is_skipped {
-            Vec::new()
+        let (warnings, decision_notes) = if is_skipped {
+            let skip_note = match action {
+                PlannedAction::SkipExisting => DecisionNote::new(
+                    DecisionCategory::Action,
+                    "skip (existing)",
+                    "destination already exists and conflict policy is skip",
+                ),
+                PlannedAction::SkipUpToDate if same_endpoint => DecisionNote::new(
+                    DecisionCategory::Action,
+                    "skip (already matches target)",
+                    "in-place source already matches target specs; skipped redundant self-copy",
+                ),
+                PlannedAction::SkipUpToDate => DecisionNote::new(
+                    DecisionCategory::Action,
+                    "skip (up to date)",
+                    "destination is newer than or equal to source (--update)",
+                ),
+                _ => unreachable!(),
+            };
+            (Vec::new(), vec![skip_note])
         } else {
-            decision.warnings
+            (decision.warnings, decision.decision_notes)
         };
         let delete_source_after =
             !is_skipped && config.in_place && config.delete_source && !same_endpoint;
@@ -149,6 +172,7 @@ pub fn plan_batch(
             delete_source_after,
             estimated_weight,
             warnings,
+            decision_notes,
         });
     }
 
@@ -299,66 +323,92 @@ pub fn plan_action(
 ) -> Result<PlannedDecision, PlanError> {
     let converted = plan_conversion(probe, config, caps)?;
 
-    if let Some(decision) = try_stream_copy(probe, config, &converted.plan) {
-        return Ok(decision);
+    match try_stream_copy(probe, config, &converted.plan) {
+        Ok(decision) => Ok(decision),
+        Err(reencode_reasons) => {
+            let mut notes = Vec::with_capacity(1 + converted.decision_notes.len());
+            notes.push(DecisionNote::new(
+                DecisionCategory::Action,
+                "convert",
+                format!("stream copy unavailable: {}", reencode_reasons.join("; ")),
+            ));
+            notes.extend(converted.decision_notes);
+            Ok(PlannedDecision {
+                action: PlannedAction::Convert(converted.plan),
+                warnings: converted.warnings,
+                decision_notes: notes,
+            })
+        }
     }
-
-    Ok(PlannedDecision {
-        action: PlannedAction::Convert(converted.plan),
-        warnings: converted.warnings,
-    })
 }
 
 fn try_stream_copy(
     probe: &AudioProbe,
     config: &JobConfig,
     plan: &ConversionPlan,
-) -> Option<PlannedDecision> {
+) -> Result<PlannedDecision, Vec<String>> {
+    let mut blockers = Vec::new();
+
     if config.force_reencode {
-        return None;
+        blockers.push("--force-reencode requested".to_string());
     }
 
     // Any active channel extraction (`pan`) or optional DSP filter disables Stream Copy.
     if matches!(
         config.channels,
         ChannelMode::Left | ChannelMode::Right | ChannelMode::SingleChannel(_)
-    ) || config.has_optional_dsp()
-    {
-        return None;
+    ) {
+        blockers.push("single-channel extraction (pan) active".to_string());
+    }
+    if config.has_optional_dsp() {
+        blockers.push("optional DSP filter active".to_string());
     }
 
     // Channels and sample rate must already satisfy the resolved target.
-    if plan.channels != probe.channels || plan.sample_rate != probe.sample_rate {
-        return None;
+    if plan.channels != probe.channels {
+        blockers.push(format!(
+            "channel count changes ({}ch -> {}ch)",
+            probe.channels, plan.channels
+        ));
+    }
+    if plan.sample_rate != probe.sample_rate {
+        blockers.push(format!(
+            "sample rate changes ({} -> {})",
+            format_rate_khz(probe.sample_rate),
+            format_rate_khz(plan.sample_rate)
+        ));
     }
 
     match config.format {
         TargetFormat::Wav => {
             // Exact PCM encoder match verifies both bit depth and signedness/endianness.
             if !probe.codec.eq_ignore_ascii_case(&plan.encoder) {
-                return None;
+                blockers.push(format!(
+                    "PCM format differs ({} -> {})",
+                    probe.codec, plan.encoder
+                ));
             }
         }
         TargetFormat::Flac => {
             // Explicit --compression disables Stream Copy so requested recompression runs.
             if config.compression.is_some() {
-                return None;
+                blockers.push("explicit --compression requested".to_string());
             }
-            if !probe.codec.eq_ignore_ascii_case("flac")
-                || probe.sample_format != plan.sample_format
-            {
-                return None;
+            if !probe.codec.eq_ignore_ascii_case("flac") {
+                blockers.push(format!("codec differs ({} -> flac)", probe.codec));
+            } else if probe.sample_format != plan.sample_format {
+                blockers.push("sample bit depth differs".to_string());
             }
         }
         TargetFormat::Alac => {
             // Explicit --compression disables Stream Copy so requested recompression runs.
             if config.compression.is_some() {
-                return None;
+                blockers.push("explicit --compression requested".to_string());
             }
-            if !probe.codec.eq_ignore_ascii_case("alac")
-                || probe.sample_format != plan.sample_format
-            {
-                return None;
+            if !probe.codec.eq_ignore_ascii_case("alac") {
+                blockers.push(format!("codec differs ({} -> alac)", probe.codec));
+            } else if probe.sample_format != plan.sample_format {
+                blockers.push("sample bit depth differs".to_string());
             }
         }
         TargetFormat::Aac | TargetFormat::Mp3 | TargetFormat::Opus => {
@@ -369,19 +419,32 @@ fn try_stream_copy(
                 TargetFormat::Wav | TargetFormat::Flac | TargetFormat::Alac => unreachable!(),
             };
             if !probe.codec.eq_ignore_ascii_case(expected_codec) {
-                return None;
-            }
-
-            // Unified 1.05x lossy threshold: re-encode only when --bitrate is explicitly
-            // requested and source bitrate exceeds target_bitrate * 1.05 (or is unknown).
-            if let Some(target_kbps) = config.bitrate_kbps {
+                blockers.push(format!(
+                    "codec differs ({} -> {expected_codec})",
+                    probe.codec
+                ));
+            } else if let Some(target_kbps) = config.bitrate_kbps {
+                // Unified 1.05x lossy threshold: re-encode only when --bitrate is explicitly
+                // requested and source bitrate exceeds target_bitrate * 1.05 (or is unknown).
                 let target_bps = u64::from(target_kbps) * 1_000;
-                let src_bps = probe.bitrate_bps?;
-                if u128::from(src_bps) * 100 > u128::from(target_bps) * 105 {
-                    return None;
+                match probe.bitrate_bps {
+                    None => {
+                        blockers.push("source bitrate unknown with explicit --bitrate".to_string());
+                    }
+                    Some(src_bps) if u128::from(src_bps) * 100 > u128::from(target_bps) * 105 => {
+                        let src_kbps = src_bps.saturating_add(500) / 1_000;
+                        blockers.push(format!(
+                            "source bitrate ({src_kbps} kbps) exceeds 1.05x target tolerance ({target_kbps} kbps)"
+                        ));
+                    }
+                    Some(_) => {}
                 }
             }
         }
+    }
+
+    if !blockers.is_empty() {
+        return Err(blockers);
     }
 
     let container_matches = container_matches_target(&probe.container, config.format);
@@ -393,20 +456,83 @@ fn try_stream_copy(
 
     // Block direct fs::copy whenever a real video track exists, container differs, MP4 moov is not
     // confirmed before mdat, or an embedded cover must be stripped.
-    let must_remux =
-        probe.has_video_track || !container_matches || needs_faststart_remux || must_strip_cover;
+    let mut remux_reasons = Vec::new();
+    if probe.has_video_track {
+        remux_reasons.push("real video track excluded".to_string());
+    }
+    if !container_matches {
+        remux_reasons.push(format!(
+            "container differs ({} -> {})",
+            probe.container,
+            config.format.extension()
+        ));
+    }
+    if needs_faststart_remux {
+        remux_reasons.push("MP4 moov atom not confirmed before mdat (+faststart)".to_string());
+    }
+    if must_strip_cover {
+        if config.strip_cover {
+            remux_reasons.push("embedded cover art stripped via --strip-cover".to_string());
+        } else {
+            remux_reasons.push(format!(
+                "target format {} does not support embedded cover art",
+                config.format
+            ));
+        }
+    }
 
-    if !must_remux {
-        return Some(PlannedDecision {
+    if remux_reasons.is_empty() {
+        let mut copy_reasons =
+            vec!["codec, container, sample rate, and channels already match target".to_string()];
+        if config.format.is_lossless() {
+            copy_reasons.push("bit depth matches target".to_string());
+        } else if let Some(target_kbps) = config.bitrate_kbps
+            && let Some(src_bps) = probe.bitrate_bps
+        {
+            let src_kbps = src_bps.saturating_add(500) / 1_000;
+            copy_reasons.push(format!(
+                "source bitrate ({src_kbps} kbps) is within 1.05x target tolerance ({target_kbps} kbps)"
+            ));
+        }
+        if is_mp4_target {
+            copy_reasons.push("MP4 +faststart already confirmed".to_string());
+        }
+
+        let mut decision_notes = vec![DecisionNote::new(
+            DecisionCategory::Action,
+            "stream-copy (fs::copy)",
+            copy_reasons.join("; "),
+        )];
+        if probe.cover_art.is_some() {
+            decision_notes.push(DecisionNote::new(
+                DecisionCategory::CoverArt,
+                "preserve (fs::copy)",
+                "embedded cover art kept intact in copied file",
+            ));
+        }
+
+        return Ok(PlannedDecision {
             action: PlannedAction::StreamCopyFile,
             warnings: Vec::new(),
+            decision_notes,
         });
     }
 
     let cover = resolve_cover_policy(probe, config);
     let warnings = cover.warning.into_iter().collect();
+    let mut decision_notes = vec![DecisionNote::new(
+        DecisionCategory::Action,
+        "stream-copy (remux)",
+        format!(
+            "audio stream compatible (-c:a copy); remux required: {}",
+            remux_reasons.join("; ")
+        ),
+    )];
+    if let Some(note) = cover.note {
+        decision_notes.push(note);
+    }
 
-    Some(PlannedDecision {
+    Ok(PlannedDecision {
         action: PlannedAction::StreamCopyRemux(RemuxPlan {
             container: config.format.extension().to_string(),
             mp4_faststart: is_mp4_target,
@@ -414,6 +540,7 @@ fn try_stream_copy(
             copy_cover_stream_index: cover.copy_cover_stream_index,
         }),
         warnings,
+        decision_notes,
     })
 }
 

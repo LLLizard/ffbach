@@ -563,3 +563,202 @@ fn dry_run_honors_quiet_flag() {
     );
     assert!(!out_dir.join("good.flac").exists());
 }
+
+#[test]
+fn dry_run_explain_reports_decisions_and_groups_identical_jobs() {
+    let fixtures = shared_fixtures();
+    let work = TempDir::new().expect("temp workdir");
+    let in_dir = work.path().join("in");
+    let out_dir = work.path().join("out");
+    fs::create_dir_all(&in_dir).unwrap();
+
+    // 4 identical 16-bit 44.1 kHz WAVs -> should collapse into one grouped CONVERT entry (+1 more).
+    for idx in 1..=4 {
+        fs::copy(
+            &fixtures.wav_16b_44k1_stereo,
+            in_dir.join(format!("identical_{idx}.wav")),
+        )
+        .unwrap();
+    }
+    // 1 distinct 32-bit float 48 kHz WAV -> separate CONVERT group with 24-bit auto + soxr 28.
+    fs::copy(&fixtures.wav_32f_48k_stereo, in_dir.join("float_48k.wav")).unwrap();
+
+    let out = ffbach_cmd()
+        .current_dir(work.path())
+        .arg(&in_dir)
+        .args(["-f", "flac", "-r", "48", "--dry-run", "--explain", "-o"])
+        .arg(&out_dir)
+        .output()
+        .expect("run --dry-run --explain");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        !out_dir.exists(),
+        "--dry-run --explain must not write files"
+    );
+    assert!(
+        stdout.contains("Planner explanation:"),
+        "expected Planner explanation section on stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("4 files (") && stdout.contains("+1 more)"),
+        "expected 4 identical WAVs grouped with +1 more:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("16-bit (auto)") && stdout.contains("triangular_hp"),
+        "expected 16-bit auto + triangular_hp dithering rationale for resampled 16-bit WAVs:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("24-bit (auto)") && stdout.contains("keep 48 kHz"),
+        "expected separate 24-bit auto + keep 48 kHz rationale for float 48 kHz WAV:\n{stdout}"
+    );
+
+    // Stream copy + cover art rationale via `--dry-run --explain`.
+    let copy_dir = work.path().join("copy_in");
+    fs::create_dir_all(&copy_dir).unwrap();
+    fs::copy(
+        &fixtures.wav_16b_44k1_stereo,
+        copy_dir.join("already_wav.wav"),
+    )
+    .unwrap();
+    fs::copy(
+        &fixtures.hires_96k_24b_stereo_flac_cover,
+        copy_dir.join("with_cover.flac"),
+    )
+    .unwrap();
+
+    let copy_out = ffbach_cmd()
+        .current_dir(work.path())
+        .arg(&copy_dir)
+        .args(["-f", "wav", "-n", "--explain", "-o"])
+        .arg(&out_dir)
+        .output()
+        .expect("run stream-copy + cover --explain");
+    let copy_stdout = String::from_utf8_lossy(&copy_out.stdout);
+    let copy_stderr = String::from_utf8_lossy(&copy_out.stderr);
+    assert!(
+        copy_out.status.success(),
+        "stdout:\n{copy_stdout}\nstderr:\n{copy_stderr}"
+    );
+    assert!(
+        copy_stdout.contains("stream-copy (fs::copy)"),
+        "expected fs::copy rationale:\n{copy_stdout}"
+    );
+    assert!(
+        copy_stdout.contains("cover art:") && copy_stdout.contains("strip (-vn)"),
+        "expected cover art strip rationale for WAV target:\n{copy_stdout}"
+    );
+}
+
+#[test]
+fn live_convert_explain_routes_to_stderr_and_converts_files() {
+    let fixtures = shared_fixtures();
+    let work = TempDir::new().expect("temp workdir");
+    let in_dir = work.path().join("in");
+    let out_dir = work.path().join("out");
+    fs::create_dir_all(&in_dir).unwrap();
+
+    fs::copy(&fixtures.wav_16b_44k1_stereo, in_dir.join("clip.wav")).unwrap();
+
+    let run = ffbach_cmd()
+        .current_dir(work.path())
+        .arg(&in_dir)
+        .args(["-f", "flac", "--explain", "-o"])
+        .arg(&out_dir)
+        .output()
+        .expect("run live convert --explain");
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains("Planner explanation:") && stderr.contains("16-bit (auto)"),
+        "expected Planner explanation on stderr during live convert:\nstderr:\n{stderr}\nstdout:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("Planner explanation:"),
+        "stdout must stay clean for final summary during live convert:\nstdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("1 converted"),
+        "expected final summary on stdout:\n{stdout}"
+    );
+
+    let flac_out = out_dir.join("clip.flac");
+    assert!(flac_out.exists());
+    let meta = ffprobe_json(&flac_out).expect("ffprobe converted flac");
+    assert_eq!(audio_stream(&meta)["codec_name"], "flac");
+    assert_eq!(audio_stream(&meta)["sample_rate"], "44100");
+    assert_no_leftover_temps(&out_dir);
+}
+
+#[test]
+fn dry_run_shows_estimated_output_and_ignore_disk_space_flag_succeeds() {
+    let fixtures = shared_fixtures();
+    let work = TempDir::new().expect("temp workdir");
+    let in_dir = work.path().join("in");
+    let out_dir = work.path().join("out");
+    fs::create_dir_all(&in_dir).unwrap();
+
+    fs::copy(&fixtures.wav_16b_44k1_stereo, in_dir.join("clip.wav")).unwrap();
+
+    // 1. `--dry-run` displays estimated output range and available space on destination volume.
+    let dry = ffbach_cmd()
+        .current_dir(work.path())
+        .arg(&in_dir)
+        .args(["-f", "flac", "--dry-run", "-o"])
+        .arg(&out_dir)
+        .output()
+        .expect("run --dry-run");
+    let dry_stdout = String::from_utf8_lossy(&dry.stdout);
+    let dry_stderr = String::from_utf8_lossy(&dry.stderr);
+    assert!(
+        dry.status.success(),
+        "stdout:\n{dry_stdout}\nstderr:\n{dry_stderr}"
+    );
+    assert!(
+        dry_stdout.contains("Estimated output:") && dry_stdout.contains("available:"),
+        "expected Estimated output + available volume space in --dry-run:\n{dry_stdout}"
+    );
+    assert!(!out_dir.exists(), "--dry-run must not create out_dir");
+
+    // 2. `--dry-run --quiet` suppresses the size estimate cleanly.
+    let dry_quiet = ffbach_cmd()
+        .current_dir(work.path())
+        .arg(&in_dir)
+        .args(["-f", "flac", "--dry-run", "--quiet", "-o"])
+        .arg(&out_dir)
+        .output()
+        .expect("run --dry-run --quiet");
+    assert!(dry_quiet.status.success());
+    assert!(String::from_utf8_lossy(&dry_quiet.stdout).is_empty());
+
+    // 3. Live convert with `--ignore-disk-space` bypasses volume probing and converts normally.
+    let live = ffbach_cmd()
+        .current_dir(work.path())
+        .arg(&in_dir)
+        .args(["-f", "flac", "--ignore-disk-space", "--debug", "-o"])
+        .arg(&out_dir)
+        .output()
+        .expect("run --ignore-disk-space");
+    let live_stdout = String::from_utf8_lossy(&live.stdout);
+    let live_stderr = String::from_utf8_lossy(&live.stderr);
+    assert!(
+        live.status.success(),
+        "stdout:\n{live_stdout}\nstderr:\n{live_stderr}"
+    );
+    assert!(
+        live_stderr.contains("skipping pre-flight disk-space check (--ignore-disk-space)"),
+        "expected debug notice for skipped disk-space check:\n{live_stderr}"
+    );
+    assert!(
+        live_stdout.contains("1 converted"),
+        "expected 1 converted on stdout:\n{live_stdout}"
+    );
+
+    let flac_out = out_dir.join("clip.flac");
+    assert!(flac_out.exists());
+    let meta = ffprobe_json(&flac_out).expect("ffprobe converted flac");
+    assert_eq!(audio_stream(&meta)["codec_name"], "flac");
+    assert_no_leftover_temps(&out_dir);
+}

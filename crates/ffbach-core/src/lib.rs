@@ -8,6 +8,9 @@
 pub mod audit;
 pub mod contracts;
 pub mod dsp;
+pub mod estimate;
+pub mod events;
+pub mod explain;
 pub mod loudnorm;
 pub mod paths;
 pub mod planner;
@@ -26,9 +29,9 @@ pub use contracts::{
     AudioProbe, BatchEvent, BatchPlan, BatchSummary, BitDepthMode, ChannelMode, ConflictPolicy,
     ConversionPlan, CoverArtInfo, DEFAULT_HIGHPASS_HZ, DEFAULT_LOUDNORM_LRA, DEFAULT_LOUDNORM_LUFS,
     DEFAULT_LOUDNORM_TP, DEFAULT_SILENCE_DURATION_SECS, DEFAULT_SILENCE_THRESHOLD_DB,
-    DestinationState, ExplicitFormatFlags, FileTimestamp, IoEndpoint, JobConfig, LoudnormConfig,
-    LoudnormMode, PlanError, PlannedAction, PlannedJob, ProbeSource, RemuxPlan, SampleFormat,
-    SilenceTrimConfig, TargetFormat, TimeRange,
+    DecisionCategory, DecisionNote, DestinationState, ExplicitFormatFlags, FileTimestamp,
+    IoEndpoint, JobConfig, LoudnormConfig, LoudnormMode, PlanError, PlannedAction, PlannedJob,
+    ProbeSource, RemuxPlan, SampleFormat, SilenceTrimConfig, TargetFormat, TimeRange,
 };
 pub use dsp::{
     AAC_VALID_SAMPLE_RATES, MAX_BITRATE_KBPS, MAX_HIGHPASS_HZ, MAX_LOUDNORM_LRA, MAX_LOUDNORM_LUFS,
@@ -37,6 +40,16 @@ pub use dsp::{
     MIN_SILENCE_THRESHOLD_DB, MP3_VALID_SAMPLE_RATES, OPUS_VALID_SAMPLE_RATES, PlannedConversion,
     PlannerCapabilities, plan_conversion, resolve_job_config, validate_job_config,
 };
+pub use estimate::{
+    BatchSizeEstimate, DiskSpaceReport, DiskSpaceStatus, EstimatedSize, JobSizeEstimate,
+    VolumeDiskCheck, VolumeDiskDemand, VolumeSpaceInfo, estimate_action_size, estimate_batch_size,
+    estimate_job_size, evaluate_disk_space,
+};
+pub use events::{
+    EVENT_STREAM_SCHEMA_VERSION, EventPayload, EventRecord, format_batch_event_jsonl,
+    parse_event_jsonl_line,
+};
+pub use explain::{DecisionGroup, ExplainActionKind, group_decision_notes};
 pub use loudnorm::{
     LoudnormMeasurement, LoudnormParseError, LoudnormPass2Mode, LoudnormPass2Plan,
     build_loudnorm_pass1_filtergraph, parse_loudnorm_json, resolve_loudnorm_pass2_plan,

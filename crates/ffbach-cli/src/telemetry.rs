@@ -709,6 +709,7 @@ mod tests {
             delete_source_after: false,
             estimated_weight: weight,
             warnings: vec![],
+            decision_notes: vec![],
         }
     }
 
