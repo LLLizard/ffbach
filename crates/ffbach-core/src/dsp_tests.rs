@@ -871,7 +871,7 @@ proptest! {
         };
 
         match plan_conversion(&probe, &config, caps) {
-            Ok(PlannedConversion { plan, warnings }) => {
+            Ok(PlannedConversion { plan, warnings, .. }) => {
                 prop_assert!(src_rate > 0 && src_channels > 0);
                 prop_assert!(plan.sample_rate > 0);
                 prop_assert!(plan.channels > 0);
@@ -1019,7 +1019,7 @@ proptest! {
             ..PlannerCapabilities::default()
         };
 
-        if let Ok(PlannedConversion { plan, warnings }) = plan_conversion(&probe, &config, caps) {
+        if let Ok(PlannedConversion { plan, warnings, .. }) = plan_conversion(&probe, &config, caps) {
             let chain = &plan.filter_chain;
             let idx_pan = chain.iter().position(|s| s.starts_with("pan="));
             let idx_aformat = chain.iter().position(|s| s == "aformat=sample_fmts=dblp");
@@ -1351,5 +1351,171 @@ fn user_facing_validation_errors_avoid_debug_formatting() {
             .any(|w| w.contains("incompatible with mp3") && !w.contains("Mp3")),
         "unexpected cover warnings: {:?}",
         cover_plan.warnings
+    );
+}
+
+#[test]
+fn decision_notes_cover_bit_depth_resampling_dithering_dsp_and_cover() {
+    use crate::contracts::{CoverArtInfo, DecisionCategory, LoudnormConfig, SilenceTrimConfig};
+
+    fn note_for(
+        notes: &[crate::contracts::DecisionNote],
+        cat: DecisionCategory,
+    ) -> &crate::contracts::DecisionNote {
+        notes
+            .iter()
+            .find(|n| n.category == cat)
+            .unwrap_or_else(|| panic!("missing DecisionNote for {cat:?} in {notes:?}"))
+    }
+
+    // 1. 16-bit lossless -> FLAC with same rate & no DSP: 16-bit auto, keep rate, no dither.
+    let wav16 = sample_probe("pcm_s16le", false, 44_100, 2, Some(SampleFormat::Int(16)));
+    let res16 = plan_conversion(
+        &wav16,
+        &base_config(TargetFormat::Flac),
+        PlannerCapabilities::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        note_for(&res16.decision_notes, DecisionCategory::BitDepth).decision,
+        "16-bit (auto)"
+    );
+    assert!(
+        note_for(&res16.decision_notes, DecisionCategory::Resampling)
+            .decision
+            .contains("keep 44.1 kHz")
+    );
+    assert_eq!(
+        note_for(&res16.decision_notes, DecisionCategory::Dithering).decision,
+        "none"
+    );
+    assert!(
+        note_for(&res16.decision_notes, DecisionCategory::Encoder)
+            .decision
+            .contains("flac (c=8)")
+    );
+
+    // 2. 32f 96 kHz -> 48 kHz FLAC with mjpeg cover: 24-bit auto, soxr precision=28, no dither, preserve cover.
+    let mut wav32f = sample_probe("pcm_f32le", false, 96_000, 2, Some(SampleFormat::Float(32)));
+    wav32f.cover_art = Some(CoverArtInfo {
+        stream_index: Some(1),
+        codec: Some("mjpeg".to_string()),
+    });
+    let mut cfg_flac48 = base_config(TargetFormat::Flac);
+    cfg_flac48.sample_rate = Some(48_000);
+    let res24 = plan_conversion(&wav32f, &cfg_flac48, PlannerCapabilities::default()).unwrap();
+    assert_eq!(
+        note_for(&res24.decision_notes, DecisionCategory::BitDepth).decision,
+        "24-bit (auto)"
+    );
+    assert!(
+        note_for(&res24.decision_notes, DecisionCategory::Resampling)
+            .decision
+            .contains("libsoxr (precision=28)")
+    );
+    assert_eq!(
+        note_for(&res24.decision_notes, DecisionCategory::Dithering).decision,
+        "none"
+    );
+    assert_eq!(
+        note_for(&res24.decision_notes, DecisionCategory::CoverArt).decision,
+        "preserve (stream 0:1)"
+    );
+
+    // 3. 16-bit 44.1 kHz -> 16-bit FLAC with loudnorm + highpass + trim + mono, without libsoxr:
+    //    dithering triangular_hp, native swr fallback, loudnorm 192 kHz resampling, FLAC frame_size, DSP note.
+    let mut cfg_dsp = base_config(TargetFormat::Flac);
+    cfg_dsp.channels = ChannelMode::Mono;
+    cfg_dsp.highpass_hz = Some(80.0);
+    cfg_dsp.trim_silence = Some(SilenceTrimConfig::default());
+    cfg_dsp.loudnorm = Some(LoudnormConfig::two_pass_linear());
+    let no_soxr = PlannerCapabilities {
+        has_libsoxr: false,
+        ..PlannerCapabilities::default()
+    };
+    let res_dsp = plan_conversion(&wav16, &cfg_dsp, no_soxr).unwrap();
+    assert_eq!(
+        note_for(&res_dsp.decision_notes, DecisionCategory::Dithering).decision,
+        "triangular_hp"
+    );
+    assert!(
+        note_for(&res_dsp.decision_notes, DecisionCategory::Resampling)
+            .decision
+            .contains("native swr")
+    );
+    assert!(
+        note_for(&res_dsp.decision_notes, DecisionCategory::Resampling)
+            .reason
+            .contains("192 kHz")
+    );
+    assert_eq!(
+        note_for(&res_dsp.decision_notes, DecisionCategory::Channels).decision,
+        "mono (downmix)"
+    );
+    assert!(
+        note_for(&res_dsp.decision_notes, DecisionCategory::Dsp)
+            .decision
+            .contains("loudnorm 2-pass linear")
+    );
+    assert!(
+        note_for(&res_dsp.decision_notes, DecisionCategory::Encoder)
+            .reason
+            .contains("-frame_size 4608")
+    );
+
+    // 4. Opus auto-resample from 44.1 kHz -> 48 kHz + multichannel mapping_family + cover strip.
+    let mut surround = sample_probe("flac", false, 44_100, 6, Some(SampleFormat::Int(24)));
+    surround.channel_layout = Some("5.1(side)".to_string());
+    surround.cover_art = Some(CoverArtInfo {
+        stream_index: Some(1),
+        codec: Some("png".to_string()),
+    });
+    let res_opus = plan_conversion(
+        &surround,
+        &base_config(TargetFormat::Opus),
+        PlannerCapabilities::default(),
+    )
+    .unwrap();
+    assert!(
+        note_for(&res_opus.decision_notes, DecisionCategory::Resampling)
+            .reason
+            .contains("auto-selected 48 kHz")
+    );
+    assert!(
+        note_for(&res_opus.decision_notes, DecisionCategory::Encoder)
+            .reason
+            .contains("-mapping_family 255")
+    );
+    assert_eq!(
+        note_for(&res_opus.decision_notes, DecisionCategory::CoverArt).decision,
+        "strip (-vn)"
+    );
+    assert!(
+        note_for(&res_opus.decision_notes, DecisionCategory::CoverArt)
+            .reason
+            .contains("does not support")
+    );
+
+    // 5. AAC encoder selection: libfdk_aac VBR 5 vs native aac fallback.
+    let fdk_caps = PlannerCapabilities {
+        has_libfdk_aac: true,
+        ..PlannerCapabilities::default()
+    };
+    let res_fdk = plan_conversion(&wav16, &base_config(TargetFormat::Aac), fdk_caps).unwrap();
+    assert!(
+        note_for(&res_fdk.decision_notes, DecisionCategory::Encoder)
+            .decision
+            .contains("libfdk_aac (VBR 5")
+    );
+    let res_native = plan_conversion(
+        &wav16,
+        &base_config(TargetFormat::Aac),
+        PlannerCapabilities::default(),
+    )
+    .unwrap();
+    assert!(
+        note_for(&res_native.decision_notes, DecisionCategory::Encoder)
+            .decision
+            .contains("aac (320 kbps")
     );
 }

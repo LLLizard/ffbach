@@ -1334,3 +1334,138 @@ fn wav_extensible_24_in_32_does_not_stream_copy_to_24bit_wav() {
         other => panic!("expected Convert to packed pcm_s24le, got {other:?}"),
     }
 }
+
+#[test]
+fn planner_decision_notes_explain_stream_copy_remux_convert_and_skip() {
+    use crate::contracts::{DecisionCategory, FileTimestamp};
+
+    let caps = PlannerCapabilities::default();
+
+    // 1. StreamCopyFile (MP3 within 1.05x bitrate tolerance + cover art preserved in fs::copy).
+    let mut mp3_ok = make_probe("mp3", true, "mp3", 44_100, 2, None);
+    mp3_ok.bitrate_bps = Some(132_000); // <= 128 * 1.05 = 134.4 kbps
+    mp3_ok.cover_art = Some(CoverArtInfo {
+        stream_index: Some(1),
+        codec: Some("mjpeg".to_string()),
+    });
+    let mut cfg_mp3_128 = cfg(TargetFormat::Mp3);
+    cfg_mp3_128.bitrate_kbps = Some(128);
+    let copy_dec = plan_action(&mp3_ok, &cfg_mp3_128, caps).unwrap();
+    assert_eq!(copy_dec.action, PlannedAction::StreamCopyFile);
+    assert_eq!(
+        copy_dec.decision_notes[0].category,
+        DecisionCategory::Action
+    );
+    assert_eq!(
+        copy_dec.decision_notes[0].decision,
+        "stream-copy (fs::copy)"
+    );
+    assert!(copy_dec.decision_notes[0].reason.contains("1.05x"));
+    assert!(copy_dec.decision_notes.iter().any(|n| {
+        n.category == DecisionCategory::CoverArt && n.decision == "preserve (fs::copy)"
+    }));
+
+    // 2. Convert when MP3 exceeds 1.05x bitrate tolerance -> Action note cites bitrate threshold.
+    let mut mp3_hi = mp3_ok.clone();
+    mp3_hi.bitrate_bps = Some(320_000);
+    let conv_dec = plan_action(&mp3_hi, &cfg_mp3_128, caps).unwrap();
+    assert!(matches!(conv_dec.action, PlannedAction::Convert(_)));
+    assert_eq!(
+        conv_dec.decision_notes[0].category,
+        DecisionCategory::Action
+    );
+    assert_eq!(conv_dec.decision_notes[0].decision, "convert");
+    assert!(conv_dec.decision_notes[0].reason.contains("exceeds 1.05x"));
+
+    // 3. StreamCopyRemux for non-faststart MP4 with video track -> Action note lists both causes.
+    let mut mp4_vid = make_probe("aac", true, "mp4", 48_000, 2, None);
+    mp4_vid.has_video_track = true;
+    mp4_vid.mp4_faststart = Some(false);
+    let remux_dec = plan_action(&mp4_vid, &cfg(TargetFormat::Aac), caps).unwrap();
+    assert!(matches!(
+        remux_dec.action,
+        PlannedAction::StreamCopyRemux(_)
+    ));
+    assert_eq!(remux_dec.decision_notes[0].decision, "stream-copy (remux)");
+    assert!(remux_dec.decision_notes[0].reason.contains("video track"));
+    assert!(remux_dec.decision_notes[0].reason.contains("+faststart"));
+
+    // 4. SkipExisting and SkipUpToDate (update & in-place same-file no-op) populate single skip note.
+    let wav16 = make_probe(
+        "pcm_s16le",
+        false,
+        "wav",
+        44_100,
+        2,
+        Some(SampleFormat::Int(16)),
+    );
+    let t = FileTimestamp {
+        secs: 1_700_000_000,
+        nanos: 0,
+    };
+    let existing_input = BatchInput::new(
+        IoEndpoint::local_path("in/a.wav"),
+        IoEndpoint::local_path("out/a.flac"),
+        wav16.clone(),
+    )
+    .with_destination_state(DestinationState::Existing {
+        source_modified: Some(t),
+        destination_modified: Some(t),
+        same_file: false,
+    });
+
+    let skip_plan = plan_batch(
+        std::slice::from_ref(&existing_input),
+        &cfg(TargetFormat::Flac),
+        caps,
+        CaseSensitivity::Sensitive,
+    )
+    .unwrap();
+    assert_eq!(skip_plan.jobs[0].action, PlannedAction::SkipExisting);
+    assert_eq!(skip_plan.jobs[0].decision_notes.len(), 1);
+    assert_eq!(
+        skip_plan.jobs[0].decision_notes[0].decision,
+        "skip (existing)"
+    );
+
+    let mut update_cfg = cfg(TargetFormat::Flac);
+    update_cfg.conflict_policy = ConflictPolicy::Update;
+    let upd_plan = plan_batch(
+        &[existing_input],
+        &update_cfg,
+        caps,
+        CaseSensitivity::Sensitive,
+    )
+    .unwrap();
+    assert_eq!(upd_plan.jobs[0].action, PlannedAction::SkipUpToDate);
+    assert_eq!(upd_plan.jobs[0].decision_notes.len(), 1);
+    assert_eq!(
+        upd_plan.jobs[0].decision_notes[0].decision,
+        "skip (up to date)"
+    );
+
+    let same_in_place = BatchInput::new(
+        IoEndpoint::local_path("dir/a.wav"),
+        IoEndpoint::local_path("dir/a.wav"),
+        wav16,
+    )
+    .with_destination_state(DestinationState::Existing {
+        source_modified: Some(t),
+        destination_modified: Some(t),
+        same_file: true,
+    });
+    let mut in_place_wav = cfg(TargetFormat::Wav);
+    in_place_wav.in_place = true;
+    let noop_plan = plan_batch(
+        &[same_in_place],
+        &in_place_wav,
+        caps,
+        CaseSensitivity::Sensitive,
+    )
+    .unwrap();
+    assert_eq!(noop_plan.jobs[0].action, PlannedAction::SkipUpToDate);
+    assert_eq!(
+        noop_plan.jobs[0].decision_notes[0].decision,
+        "skip (already matches target)"
+    );
+}

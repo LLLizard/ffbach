@@ -61,6 +61,7 @@ fn convert_flac_job(job_id: u64, weight: f64, dur: Option<f64>, size: u64) -> Pl
         delete_source_after: false,
         estimated_weight: weight,
         warnings: vec![],
+        decision_notes: vec![],
     }
 }
 
@@ -94,6 +95,7 @@ fn pcm_wav_to_wav_job(
         delete_source_after: false,
         estimated_weight: 5.0,
         warnings: vec![],
+        decision_notes: vec![],
     }
 }
 
@@ -758,6 +760,7 @@ async fn dispatcher_mock_isolates_failures_emits_warnings_and_skips_without_dist
         delete_source_after: false,
         estimated_weight: 3.0,
         warnings: vec![],
+        decision_notes: vec![],
     };
 
     let copy_ok = PlannedJob {
@@ -775,6 +778,7 @@ async fn dispatcher_mock_isolates_failures_emits_warnings_and_skips_without_dist
         delete_source_after: false,
         estimated_weight: 4.0,
         warnings: vec![],
+        decision_notes: vec![],
     };
 
     // 10 skipped jobs must NOT inflate `remaining` for Tail Optimization!
@@ -790,6 +794,7 @@ async fn dispatcher_mock_isolates_failures_emits_warnings_and_skips_without_dist
             delete_source_after: false,
             estimated_weight: 0.0,
             warnings: vec![],
+            decision_notes: vec![],
         });
     }
 

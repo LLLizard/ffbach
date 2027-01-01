@@ -62,6 +62,7 @@ async fn run_planned_job(
         delete_source_after: false,
         estimated_weight: 1.0,
         warnings: decision.warnings,
+        decision_notes: decision.decision_notes,
     };
 
     let (tx, mut rx) = mpsc::channel(16);

@@ -4,9 +4,11 @@
 use serde::{Deserialize, Serialize};
 
 use crate::contracts::{
-    AudioProbe, BitDepthMode, ChannelMode, ConversionPlan, ExplicitFormatFlags, JobConfig,
-    LoudnormConfig, LoudnormMode, PlanError, SampleFormat, TargetFormat,
+    AudioProbe, BitDepthMode, ChannelMode, ConversionPlan, DecisionCategory, DecisionNote,
+    ExplicitFormatFlags, JobConfig, LoudnormConfig, LoudnormMode, PlanError, SampleFormat,
+    TargetFormat,
 };
+use crate::explain::format_rate_khz;
 use crate::loudnorm::format_dsp_number;
 
 /// Valid AAC sample rates in Hz (ascending).
@@ -124,11 +126,21 @@ impl Default for PlannerCapabilities {
     }
 }
 
-/// Output of [`plan_conversion`]: a self-contained [`ConversionPlan`] plus planner warnings.
+/// Output of [`plan_conversion`]: a self-contained [`ConversionPlan`], planner warnings, and
+/// structured [`DecisionNote`] rationales.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlannedConversion {
     pub plan: ConversionPlan,
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decision_notes: Vec<DecisionNote>,
+}
+
+struct BitDepthDecision {
+    sample_format: Option<SampleFormat>,
+    apply_dither: bool,
+    bit_depth_note: Option<DecisionNote>,
+    dither_note: Option<DecisionNote>,
 }
 
 struct ChannelDecision {
@@ -136,6 +148,7 @@ struct ChannelDecision {
     pan_filter: Option<String>,
     ochl: Option<&'static str>,
     channel_summing: bool,
+    note: Option<DecisionNote>,
 }
 
 struct EncoderSpec {
@@ -144,6 +157,7 @@ struct EncoderSpec {
     bitrate_bps: Option<u64>,
     compression: Option<u8>,
     codec_args: Vec<String>,
+    note: DecisionNote,
 }
 
 /// Pure cover-art disposition decided from source probe metadata, target format, and user flags.
@@ -152,6 +166,7 @@ pub(crate) struct CoverDecision {
     pub strip_cover: bool,
     pub copy_cover_stream_index: Option<u32>,
     pub warning: Option<String>,
+    pub note: Option<DecisionNote>,
 }
 
 /// Returns `true` for target formats whose muxers preserve embedded `attached_pic` streams.
@@ -192,11 +207,35 @@ fn format_valid_rates_khz(rates_hz: &[u32]) -> String {
 /// (`-map 0:<index> -c:v copy -disposition:v:0 attached_pic`) or stripped (`-vn`), emitting a
 /// non-fatal warning when a source cover cannot be muxed safely.
 pub(crate) fn resolve_cover_policy(probe: &AudioProbe, config: &JobConfig) -> CoverDecision {
-    if config.strip_cover || !format_supports_cover(config.format) {
+    if config.strip_cover {
         return CoverDecision {
             strip_cover: true,
             copy_cover_stream_index: None,
             warning: None,
+            note: Some(DecisionNote::new(
+                DecisionCategory::CoverArt,
+                "strip (-vn)",
+                "requested via --strip-cover",
+            )),
+        };
+    }
+
+    if !format_supports_cover(config.format) {
+        let note = probe.cover_art.as_ref().map(|_| {
+            DecisionNote::new(
+                DecisionCategory::CoverArt,
+                "strip (-vn)",
+                format!(
+                    "target format {} does not support embedded attached_pic cover art",
+                    config.format
+                ),
+            )
+        });
+        return CoverDecision {
+            strip_cover: true,
+            copy_cover_stream_index: None,
+            warning: None,
+            note,
         };
     }
 
@@ -205,6 +244,7 @@ pub(crate) fn resolve_cover_policy(probe: &AudioProbe, config: &JobConfig) -> Co
             strip_cover: true,
             copy_cover_stream_index: None,
             warning: None,
+            note: None,
         };
     };
 
@@ -221,15 +261,33 @@ pub(crate) fn resolve_cover_policy(probe: &AudioProbe, config: &JobConfig) -> Co
                 "skipping embedded cover art: image codec '{codec_label}' is incompatible with {} (only mjpeg/png are preserved)",
                 config.format
             )),
+            note: Some(DecisionNote::new(
+                DecisionCategory::CoverArt,
+                "strip (-vn)",
+                format!(
+                    "embedded cover codec '{codec_label}' is incompatible with {} (only mjpeg/png preserved)",
+                    config.format
+                ),
+            )),
         };
     }
 
     match cover.stream_index {
-        Some(idx) => CoverDecision {
-            strip_cover: false,
-            copy_cover_stream_index: Some(idx),
-            warning: None,
-        },
+        Some(idx) => {
+            let codec_label = cover.codec.as_deref().unwrap_or("image");
+            CoverDecision {
+                strip_cover: false,
+                copy_cover_stream_index: Some(idx),
+                warning: None,
+                note: Some(DecisionNote::new(
+                    DecisionCategory::CoverArt,
+                    format!("preserve (stream 0:{idx})"),
+                    format!(
+                        "selectively stream-copied compatible {codec_label} attached_pic stream"
+                    ),
+                )),
+            }
+        }
         None => CoverDecision {
             strip_cover: true,
             copy_cover_stream_index: None,
@@ -237,6 +295,11 @@ pub(crate) fn resolve_cover_policy(probe: &AudioProbe, config: &JobConfig) -> Co
                 "skipping embedded cover art: exact attached_pic stream index is unknown"
                     .to_string(),
             ),
+            note: Some(DecisionNote::new(
+                DecisionCategory::CoverArt,
+                "strip (-vn)",
+                "attached_pic stream index is unknown; stripped for safe muxing",
+            )),
         },
     }
 }
@@ -260,8 +323,19 @@ pub fn plan_conversion(
     let has_optional_dsp = config.has_optional_dsp();
     let sample_altering_ops = channels.channel_summing || needs_resample || has_optional_dsp;
 
-    let (target_sample_format, apply_dither) =
-        resolve_bit_depth_and_dither(probe, config, sample_altering_ops)?;
+    let BitDepthDecision {
+        sample_format: target_sample_format,
+        apply_dither,
+        bit_depth_note,
+        dither_note,
+    } = resolve_bit_depth_and_dither(
+        probe,
+        config,
+        channels.channel_summing,
+        needs_resample,
+        has_optional_dsp,
+        sample_altering_ops,
+    )?;
 
     let target_layout = match config.channels {
         ChannelMode::Keep => probe.channel_layout.as_deref(),
@@ -284,7 +358,16 @@ pub fn plan_conversion(
     let cover = resolve_cover_policy(probe, config);
 
     let mut warnings = Vec::new();
+    let mut decision_notes = Vec::with_capacity(7);
     let mut filter_chain = Vec::with_capacity(6);
+    let mut dsp_stages = Vec::new();
+
+    if let Some(note) = bit_depth_note {
+        decision_notes.push(note);
+    }
+    if let Some(note) = channels.note {
+        decision_notes.push(note);
+    }
 
     // 1. Optional bit-exact single-channel extraction (`left`, `right`, `ch:<N>`).
     if let Some(pan) = channels.pan_filter {
@@ -295,12 +378,14 @@ pub fn plan_conversion(
     //    `s16p` truncation and hard clipping of phase overshoot.
     if config.highpass_hz.is_some() || config.trim_silence.is_some() {
         filter_chain.push("aformat=sample_fmts=dblp".to_string());
+        dsp_stages.push("64-bit float promotion (dblp)".to_string());
     }
 
     // 3. Optional 2-pole Butterworth high-pass filter.
     if let Some(hz) = config.highpass_hz {
         let hz_str = format_dsp_number(hz);
         filter_chain.push(format!("highpass=f={hz_str}:poles=2"));
+        dsp_stages.push(format!("highpass {hz_str} Hz (2-pole)"));
         if !has_loudnorm && matches!(target_sample_format, Some(SampleFormat::Int(16 | 24))) {
             warnings.push(format!(
                 "highpass filter ({hz_str} Hz) without --loudnorm on integer output may cause \
@@ -317,6 +402,7 @@ pub fn plan_conversion(
             "silenceremove=start_periods=1:start_duration=0:start_threshold={db}dB:\
              stop_periods=-1:stop_duration={dur}s:stop_threshold={db}dB:detection=rms"
         ));
+        dsp_stages.push(format!("silenceremove (RMS {db} dB / {dur}s)"));
     }
 
     // 5. Optional EBU R128 loudness normalization (`loudnorm`).
@@ -325,12 +411,20 @@ pub fn plan_conversion(
         let tp = format_dsp_number(ln.target_tp);
         let lra = format_dsp_number(ln.target_lra);
         filter_chain.push(format!("loudnorm=I={i}:TP={tp}:LRA={lra}"));
+        let mode_label = match ln.mode {
+            LoudnormMode::OnePass => "1-pass",
+            LoudnormMode::TwoPassLinear => "2-pass linear",
+        };
+        dsp_stages.push(format!("loudnorm {mode_label} (I={i} LUFS, TP={tp} dBTP)"));
     }
 
     // 6. Unified trailing `aresample` (`osr`, `osf`, `ochl`, `soxr`, `dither_method`).
-    let aresample = build_unified_aresample(
+    let (aresample, resample_note) = build_unified_aresample(
         AresampleParams {
+            src_hz: probe.sample_rate,
             target_hz,
+            explicit_rate: config.sample_rate.is_some(),
+            has_loudnorm,
             needs_resample,
             osf: encoder_spec.osf,
             ochl: channels.ochl,
@@ -342,6 +436,22 @@ pub fn plan_conversion(
         &mut warnings,
     );
     filter_chain.push(aresample);
+    decision_notes.push(resample_note);
+
+    if let Some(note) = dither_note {
+        decision_notes.push(note);
+    }
+    if !dsp_stages.is_empty() {
+        decision_notes.push(DecisionNote::new(
+            DecisionCategory::Dsp,
+            dsp_stages.join(" -> "),
+            "applied inside unified single-pass filtergraph before trailing aresample",
+        ));
+    }
+    decision_notes.push(encoder_spec.note);
+    if let Some(note) = cover.note {
+        decision_notes.push(note);
+    }
 
     if let Some(cover_warning) = cover.warning {
         warnings.push(cover_warning);
@@ -370,7 +480,11 @@ pub fn plan_conversion(
         two_pass_loudnorm,
     };
 
-    Ok(PlannedConversion { plan, warnings })
+    Ok(PlannedConversion {
+        plan,
+        warnings,
+        decision_notes,
+    })
 }
 
 /// Validates and resolves format-sensitive parameters on a [`JobConfig`].
@@ -653,24 +767,70 @@ fn resolve_channels(probe: &AudioProbe, config: &JobConfig) -> Result<ChannelDec
             pan_filter: None,
             ochl: None,
             channel_summing: false,
+            note: None,
         },
-        ChannelMode::Mono => ChannelDecision {
-            target_channels: 1,
-            pan_filter: None,
-            ochl: Some("mono"),
-            channel_summing: probe.channels != 1,
-        },
-        ChannelMode::Stereo => ChannelDecision {
-            target_channels: 2,
-            pan_filter: None,
-            ochl: Some("stereo"),
-            channel_summing: probe.channels != 2,
-        },
+        ChannelMode::Mono => {
+            let summing = probe.channels != 1;
+            let note = if summing {
+                DecisionNote::new(
+                    DecisionCategory::Channels,
+                    "mono (downmix)",
+                    format!(
+                        "downmixed {}ch -> 1ch via aresample ochl=mono (sample-altering)",
+                        probe.channels
+                    ),
+                )
+            } else {
+                DecisionNote::new(
+                    DecisionCategory::Channels,
+                    "mono (unchanged)",
+                    "source is already 1ch; ochl=mono is pass-through",
+                )
+            };
+            ChannelDecision {
+                target_channels: 1,
+                pan_filter: None,
+                ochl: Some("mono"),
+                channel_summing: summing,
+                note: Some(note),
+            }
+        }
+        ChannelMode::Stereo => {
+            let summing = probe.channels != 2;
+            let note = if summing {
+                DecisionNote::new(
+                    DecisionCategory::Channels,
+                    "stereo (remix)",
+                    format!(
+                        "remixed {}ch -> 2ch via aresample ochl=stereo (sample-altering)",
+                        probe.channels
+                    ),
+                )
+            } else {
+                DecisionNote::new(
+                    DecisionCategory::Channels,
+                    "stereo (unchanged)",
+                    "source is already 2ch; ochl=stereo is pass-through",
+                )
+            };
+            ChannelDecision {
+                target_channels: 2,
+                pan_filter: None,
+                ochl: Some("stereo"),
+                channel_summing: summing,
+                note: Some(note),
+            }
+        }
         ChannelMode::Left => ChannelDecision {
             target_channels: 1,
             pan_filter: Some("pan=mono|c0=c0".to_string()),
             ochl: None,
             channel_summing: false,
+            note: Some(DecisionNote::new(
+                DecisionCategory::Channels,
+                "extract left (ch:0)",
+                "bit-exact single-channel extraction via pan=mono|c0=c0 (no channel summing)",
+            )),
         },
         ChannelMode::Right => {
             if probe.channels <= 1 {
@@ -686,6 +846,11 @@ fn resolve_channels(probe: &AudioProbe, config: &JobConfig) -> Result<ChannelDec
                 pan_filter: Some("pan=mono|c0=c1".to_string()),
                 ochl: None,
                 channel_summing: false,
+                note: Some(DecisionNote::new(
+                    DecisionCategory::Channels,
+                    "extract right (ch:1)",
+                    "bit-exact single-channel extraction via pan=mono|c0=c1 (no channel summing)",
+                )),
             }
         }
         ChannelMode::SingleChannel(idx) => {
@@ -702,6 +867,13 @@ fn resolve_channels(probe: &AudioProbe, config: &JobConfig) -> Result<ChannelDec
                 pan_filter: Some(format!("pan=mono|c0=c{idx}")),
                 ochl: None,
                 channel_summing: false,
+                note: Some(DecisionNote::new(
+                    DecisionCategory::Channels,
+                    format!("extract ch:{idx}"),
+                    format!(
+                        "bit-exact single-channel extraction via pan=mono|c0=c{idx} (no channel summing)"
+                    ),
+                )),
             }
         }
     };
@@ -780,37 +952,143 @@ fn resolve_sample_rate(
 fn resolve_bit_depth_and_dither(
     probe: &AudioProbe,
     config: &JobConfig,
+    channel_summing: bool,
+    needs_resample: bool,
+    has_optional_dsp: bool,
     sample_altering_ops: bool,
-) -> Result<(Option<SampleFormat>, bool), PlanError> {
+) -> Result<BitDepthDecision, PlanError> {
     if !config.format.is_lossless() {
         let fmt = match config.format {
             TargetFormat::Opus => Some(SampleFormat::Float(32)),
             TargetFormat::Aac | TargetFormat::Mp3 => None,
             TargetFormat::Wav | TargetFormat::Flac | TargetFormat::Alac => unreachable!(),
         };
-        return Ok((fmt, false));
+        return Ok(BitDepthDecision {
+            sample_format: fmt,
+            apply_dither: false,
+            bit_depth_note: None,
+            dither_note: None,
+        });
     }
 
     let src_is_lossless_le_16 = !probe.is_lossy
         && matches!(probe.sample_format, Some(SampleFormat::Int(bits)) if bits <= 16);
 
-    let (sample_fmt, apply_dither) = match config.bit_depth {
+    let (sample_fmt, apply_dither, bit_depth_note) = match config.bit_depth {
         BitDepthMode::Auto => {
             if src_is_lossless_le_16 {
-                (SampleFormat::Int(16), sample_altering_ops)
+                let src_bits = match probe.sample_format {
+                    Some(SampleFormat::Int(b)) => b,
+                    _ => 16,
+                };
+                let reason = if src_bits == 16 {
+                    "preserved 16-bit lossless source without upsampling".to_string()
+                } else {
+                    format!(
+                        "preserved {src_bits}-bit lossless source as 16-bit without upsampling to 24-bit"
+                    )
+                };
+                (
+                    SampleFormat::Int(16),
+                    sample_altering_ops,
+                    DecisionNote::new(DecisionCategory::BitDepth, "16-bit (auto)", reason),
+                )
             } else {
-                (SampleFormat::Int(24), false)
+                let reason = if probe.is_lossy {
+                    "promoted lossy source to 24-bit to preserve decoded floating-point dynamic range"
+                        .to_string()
+                } else {
+                    match probe.sample_format {
+                        Some(SampleFormat::Float(bits)) => format!(
+                            "preserved {bits}-bit float lossless source at 24-bit integer precision"
+                        ),
+                        Some(SampleFormat::Int(bits)) => {
+                            format!("preserved {bits}-bit lossless source at 24-bit precision")
+                        }
+                        None => {
+                            "source bit depth unknown; defaulted to 24-bit to avoid precision loss"
+                                .to_string()
+                        }
+                    }
+                };
+                (
+                    SampleFormat::Int(24),
+                    false,
+                    DecisionNote::new(DecisionCategory::BitDepth, "24-bit (auto)", reason),
+                )
             }
         }
         BitDepthMode::Bits16 => (
             SampleFormat::Int(16),
             !src_is_lossless_le_16 || sample_altering_ops,
+            DecisionNote::new(
+                DecisionCategory::BitDepth,
+                "16-bit (explicit)",
+                "requested via --bits 16",
+            ),
         ),
-        BitDepthMode::Bits24 => (SampleFormat::Int(24), false),
-        BitDepthMode::Float32 => (SampleFormat::Float(32), false),
+        BitDepthMode::Bits24 => (
+            SampleFormat::Int(24),
+            false,
+            DecisionNote::new(
+                DecisionCategory::BitDepth,
+                "24-bit (explicit)",
+                "requested via --bits 24",
+            ),
+        ),
+        BitDepthMode::Float32 => (
+            SampleFormat::Float(32),
+            false,
+            DecisionNote::new(
+                DecisionCategory::BitDepth,
+                "32-bit float (explicit)",
+                "requested via --bits 32f (IEEE float WAV with -rf64 auto)",
+            ),
+        ),
     };
 
-    Ok((Some(sample_fmt), apply_dither))
+    let dither_note = if apply_dither {
+        let mut causes = Vec::new();
+        if !src_is_lossless_le_16 {
+            causes.push("quantizing >16-bit/float/lossy source to 16-bit".to_string());
+        }
+        if sample_altering_ops {
+            let mut ops = Vec::new();
+            if needs_resample {
+                ops.push("resampling");
+            }
+            if channel_summing {
+                ops.push("channel summing");
+            }
+            if has_optional_dsp {
+                ops.push("optional DSP");
+            }
+            causes.push(format!("sample-altering operations ({})", ops.join(", ")));
+        }
+        DecisionNote::new(
+            DecisionCategory::Dithering,
+            "triangular_hp",
+            format!(
+                "applied high-pass TPDF dithering for 16-bit output ({})",
+                causes.join("; ")
+            ),
+        )
+    } else {
+        let reason = match sample_fmt {
+            SampleFormat::Int(16) => {
+                "omitted on bit-exact 16-bit lossless path without sample-altering operations"
+            }
+            _ => "not required for 24-bit/32-bit float lossless output",
+        };
+        DecisionNote::new(DecisionCategory::Dithering, "none", reason)
+    };
+
+    Ok(BitDepthDecision {
+        sample_format: Some(sample_fmt),
+        apply_dither,
+        bit_depth_note: Some(bit_depth_note),
+        dither_note: Some(dither_note),
+    })
 }
 
 fn resolve_encoder_spec(
@@ -833,21 +1111,29 @@ fn resolve_encoder_spec(
                     });
                 }
             };
+            let note = DecisionNote::new(
+                DecisionCategory::Encoder,
+                format!("{encoder} (-rf64 auto)"),
+                "uncompressed WAV PCM with automatic RF64 header support for >4 GB outputs",
+            );
             Ok(EncoderSpec {
                 encoder,
                 osf,
                 bitrate_bps: None,
                 compression: None,
                 codec_args: vec!["-rf64".to_string(), "auto".to_string()],
+                note,
             })
         }
         TargetFormat::Flac => {
             let mut codec_args = Vec::with_capacity(4);
+            let mut details = Vec::new();
             let osf = match target_sample_format {
                 Some(SampleFormat::Int(16)) => "s16",
                 Some(SampleFormat::Int(24)) => {
                     codec_args.push("-bits_per_raw_sample".to_string());
                     codec_args.push("24".to_string());
+                    details.push("s32 + -bits_per_raw_sample 24".to_string());
                     "s32"
                 }
                 other => {
@@ -857,6 +1143,12 @@ fn resolve_encoder_spec(
                 }
             };
             let level = config.compression.unwrap_or(FLAC_DEFAULT_COMPRESSION);
+            let level_source = if config.compression.is_some() {
+                "explicit"
+            } else {
+                "default"
+            };
+            details.push(format!("{level_source} compression level {level}"));
             codec_args.push("-compression_level".to_string());
             codec_args.push(level.to_string());
             if config.loudnorm.is_some() {
@@ -867,23 +1159,34 @@ fn resolve_encoder_spec(
                 let flac_frame_size = if target_hz <= 48_000 { "4608" } else { "8192" };
                 codec_args.push("-frame_size".to_string());
                 codec_args.push(flac_frame_size.to_string());
+                details.push(format!(
+                    "FLAC Subset -frame_size {flac_frame_size} guard for loudnorm"
+                ));
             }
 
+            let note = DecisionNote::new(
+                DecisionCategory::Encoder,
+                format!("flac (c={level})"),
+                details.join("; "),
+            );
             Ok(EncoderSpec {
                 encoder: "flac",
                 osf,
                 bitrate_bps: None,
                 compression: Some(level),
                 codec_args,
+                note,
             })
         }
         TargetFormat::Alac => {
             let mut codec_args = Vec::with_capacity(6);
+            let mut details = Vec::new();
             let osf = match target_sample_format {
                 Some(SampleFormat::Int(16)) => "s16p",
                 Some(SampleFormat::Int(24)) => {
                     codec_args.push("-bits_per_raw_sample".to_string());
                     codec_args.push("24".to_string());
+                    details.push("s32p + -bits_per_raw_sample 24".to_string());
                     "s32p"
                 }
                 other => {
@@ -893,39 +1196,84 @@ fn resolve_encoder_spec(
                 }
             };
             let level = config.compression.unwrap_or(ALAC_DEFAULT_COMPRESSION);
+            let level_source = if config.compression.is_some() {
+                "explicit"
+            } else {
+                "default"
+            };
+            details.push(format!("{level_source} compression level {level}"));
+            details.push("MP4 +faststart".to_string());
             codec_args.push("-compression_level".to_string());
             codec_args.push(level.to_string());
             codec_args.push("-movflags".to_string());
             codec_args.push("+faststart".to_string());
 
+            let note = DecisionNote::new(
+                DecisionCategory::Encoder,
+                format!("alac (c={level}, +faststart)"),
+                details.join("; "),
+            );
             Ok(EncoderSpec {
                 encoder: "alac",
                 osf,
                 bitrate_bps: None,
                 compression: Some(level),
                 codec_args,
+                note,
             })
         }
         TargetFormat::Aac => {
             let mut codec_args = Vec::with_capacity(4);
-            let (encoder, osf, bitrate_bps) = if caps.has_libfdk_aac {
+            let (encoder, osf, bitrate_bps, note) = if caps.has_libfdk_aac {
                 if let Some(kbps) = config.bitrate_kbps {
                     codec_args.push("-b:a".to_string());
                     codec_args.push(format!("{kbps}k"));
-                    ("libfdk_aac", "s16", Some(u64::from(kbps) * 1_000))
+                    (
+                        "libfdk_aac",
+                        "s16",
+                        Some(u64::from(kbps) * 1_000),
+                        DecisionNote::new(
+                            DecisionCategory::Encoder,
+                            format!("libfdk_aac ({kbps} kbps, +faststart)"),
+                            "preferred libfdk_aac encoder at requested CBR bitrate with MP4 +faststart",
+                        ),
+                    )
                 } else {
                     codec_args.push("-vbr".to_string());
                     codec_args.push("5".to_string());
-                    ("libfdk_aac", "s16", None)
+                    (
+                        "libfdk_aac",
+                        "s16",
+                        None,
+                        DecisionNote::new(
+                            DecisionCategory::Encoder,
+                            "libfdk_aac (VBR 5, +faststart)",
+                            "preferred libfdk_aac encoder at highest VBR quality (5) with MP4 +faststart",
+                        ),
+                    )
                 }
             } else {
-                let kbps = config
-                    .bitrate_kbps
-                    .or(config.aac_fallback_bitrate_kbps)
-                    .unwrap_or(AAC_NATIVE_DEFAULT_BITRATE_KBPS);
+                let (kbps, source_desc) = if let Some(kbps) = config.bitrate_kbps {
+                    (kbps, "requested CBR bitrate")
+                } else if let Some(kbps) = config.aac_fallback_bitrate_kbps {
+                    (kbps, "preset fallback CBR bitrate")
+                } else {
+                    (AAC_NATIVE_DEFAULT_BITRATE_KBPS, "default CBR bitrate")
+                };
                 codec_args.push("-b:a".to_string());
                 codec_args.push(format!("{kbps}k"));
-                ("aac", "fltp", Some(u64::from(kbps) * 1_000))
+                (
+                    "aac",
+                    "fltp",
+                    Some(u64::from(kbps) * 1_000),
+                    DecisionNote::new(
+                        DecisionCategory::Encoder,
+                        format!("aac ({kbps} kbps, +faststart)"),
+                        format!(
+                            "libfdk_aac unavailable; using native aac at {source_desc} ({kbps} kbps) with MP4 +faststart"
+                        ),
+                    ),
+                )
             };
             codec_args.push("-movflags".to_string());
             codec_args.push("+faststart".to_string());
@@ -936,28 +1284,47 @@ fn resolve_encoder_spec(
                 bitrate_bps,
                 compression: None,
                 codec_args,
+                note,
             })
         }
         TargetFormat::Mp3 => {
             let kbps = config.bitrate_kbps.unwrap_or(MP3_DEFAULT_BITRATE_KBPS);
+            let source_desc = if config.bitrate_kbps.is_some() {
+                "requested"
+            } else {
+                "default"
+            };
             let codec_args = vec![
                 "-b:a".to_string(),
                 format!("{kbps}k"),
                 "-compression_level".to_string(),
                 "0".to_string(),
             ];
+            let note = DecisionNote::new(
+                DecisionCategory::Encoder,
+                format!("libmp3lame ({kbps} kbps, q=0)"),
+                format!(
+                    "MP3 CBR at {source_desc} {kbps} kbps with highest LAME quality (-compression_level 0)"
+                ),
+            );
             Ok(EncoderSpec {
                 encoder: "libmp3lame",
                 osf: "fltp",
                 bitrate_bps: Some(u64::from(kbps) * 1_000),
                 compression: None,
                 codec_args,
+                note,
             })
         }
         TargetFormat::Opus => {
             let kbps = config
                 .bitrate_kbps
                 .unwrap_or_else(|| opus_default_bitrate_kbps(target_channels));
+            let source_desc = if config.bitrate_kbps.is_some() {
+                "requested"
+            } else {
+                "channel-based default"
+            };
             let mut codec_args = vec![
                 "-b:a".to_string(),
                 format!("{kbps}k"),
@@ -966,18 +1333,34 @@ fn resolve_encoder_spec(
                 "-compression_level".to_string(),
                 "10".to_string(),
             ];
+            let mut reason =
+                format!("Opus VBR at {source_desc} {kbps} kbps (-vbr on, -compression_level 10)");
             if let Some(mapping_family) =
                 opus_mapping_family(target_channels, target_channel_layout)
             {
                 codec_args.push("-mapping_family".to_string());
                 codec_args.push(mapping_family.to_string());
+                let family_reason = if mapping_family == "1" {
+                    "standard Vorbis surround layout"
+                } else {
+                    "non-Vorbis or unlabeled multichannel layout"
+                };
+                reason.push_str(&format!(
+                    "; -mapping_family {mapping_family} ({family_reason})"
+                ));
             }
+            let note = DecisionNote::new(
+                DecisionCategory::Encoder,
+                format!("libopus ({kbps} kbps VBR)"),
+                reason,
+            );
             Ok(EncoderSpec {
                 encoder: "libopus",
                 osf: "flt",
                 bitrate_bps: Some(u64::from(kbps) * 1_000),
                 compression: None,
                 codec_args,
+                note,
             })
         }
     }
@@ -1016,7 +1399,10 @@ fn opus_mapping_family(channels: u16, channel_layout: Option<&str>) -> Option<&'
 }
 
 struct AresampleParams<'a> {
+    src_hz: u32,
     target_hz: u32,
+    explicit_rate: bool,
+    has_loudnorm: bool,
     needs_resample: bool,
     osf: &'a str,
     ochl: Option<&'a str>,
@@ -1026,7 +1412,10 @@ struct AresampleParams<'a> {
     has_libsoxr: bool,
 }
 
-fn build_unified_aresample(params: AresampleParams<'_>, warnings: &mut Vec<String>) -> String {
+fn build_unified_aresample(
+    params: AresampleParams<'_>,
+    warnings: &mut Vec<String>,
+) -> (String, DecisionNote) {
     let mut parts = Vec::with_capacity(5);
     if params.needs_resample {
         parts.push(format!("osr={}", params.target_hz));
@@ -1035,7 +1424,27 @@ fn build_unified_aresample(params: AresampleParams<'_>, warnings: &mut Vec<Strin
     if let Some(layout) = params.ochl {
         parts.push(format!("ochl={layout}"));
     }
-    if params.needs_resample {
+
+    let src_label = format_rate_khz(params.src_hz);
+    let dst_label = format_rate_khz(params.target_hz);
+
+    let note = if params.needs_resample {
+        let mut cause = if params.target_hz != params.src_hz {
+            if params.explicit_rate {
+                format!("{src_label} -> {dst_label} requested via --rate")
+            } else {
+                format!(
+                    "source {src_label} is not supported by {}; auto-selected {dst_label}",
+                    params.format
+                )
+            }
+        } else {
+            format!("loudnorm upsamples internally to 192 kHz; resampled back to {dst_label}")
+        };
+        if params.target_hz != params.src_hz && params.has_loudnorm {
+            cause.push_str(" (after loudnorm 192 kHz internal oversampling)");
+        }
+
         if params.has_libsoxr {
             let high_precision = params.format.is_lossless()
                 && matches!(
@@ -1044,18 +1453,40 @@ fn build_unified_aresample(params: AresampleParams<'_>, warnings: &mut Vec<Strin
                 );
             let precision = if high_precision { 28 } else { 20 };
             parts.push(format!("resampler=soxr:precision={precision}"));
+            let precision_reason = if high_precision {
+                "28-bit high-precision soxr for 24-bit/32f lossless output"
+            } else {
+                "20-bit soxr for 16-bit/lossy output"
+            };
+            DecisionNote::new(
+                DecisionCategory::Resampling,
+                format!("{dst_label} via libsoxr (precision={precision})"),
+                format!("{cause}; {precision_reason}"),
+            )
         } else {
             warnings.push(
                 "libsoxr is unavailable in this FFmpeg build; falling back to native swr resampler"
                     .to_string(),
             );
+            DecisionNote::new(
+                DecisionCategory::Resampling,
+                format!("{dst_label} via native swr (fallback)"),
+                format!("{cause}; libsoxr unavailable in FFmpeg build"),
+            )
         }
-    }
+    } else {
+        DecisionNote::new(
+            DecisionCategory::Resampling,
+            format!("keep {dst_label}"),
+            "source sample rate already matches target; no resampling needed",
+        )
+    };
+
     if params.apply_dither {
         parts.push("dither_method=triangular_hp".to_string());
     }
 
-    format!("aresample={}", parts.join(":"))
+    (format!("aresample={}", parts.join(":")), note)
 }
 
 #[cfg(test)]

@@ -261,6 +261,7 @@ async fn debug_sink_emits_command_on_stream_copy_and_ffmpeg_failure() {
         delete_source_after: false,
         estimated_weight: 1.0,
         warnings: vec![],
+        decision_notes: vec![],
     };
 
     let (tx, _rx) = mpsc::channel(16);

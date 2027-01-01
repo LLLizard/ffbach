@@ -82,6 +82,13 @@ pub enum ConflictPolicyArg {
     Update,
 }
 
+/// Supported live machine-readable event stream formats (`--events`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum EventsFormatArg {
+    #[value(name = "jsonl")]
+    Jsonl,
+}
+
 impl From<ConflictPolicyArg> for ConflictPolicy {
     fn from(value: ConflictPolicyArg) -> Self {
         match value {
@@ -263,6 +270,10 @@ pub struct ConvertArgs {
     #[arg(short = 'n', long = "dry-run", help_heading = HEADING_IO_SAFETY)]
     pub dry_run: bool,
 
+    /// Bypass the pre-flight destination disk-space safety check.
+    #[arg(long = "ignore-disk-space", help_heading = HEADING_IO_SAFETY)]
+    pub ignore_disk_space: bool,
+
     /// Apply a 2-pole Butterworth high-pass filter (default: 80 Hz; use `--highpass=<HZ>` for a custom cutoff).
     #[arg(
         long = "highpass",
@@ -375,6 +386,20 @@ pub struct ConvertArgs {
     #[arg(long = "force-reencode", help_heading = HEADING_PERF_DIAG)]
     pub force_reencode: bool,
 
+    /// Print structured planner rationales for automatic decisions (Stream Copy, bit depth, resampling, dithering, cover art).
+    #[arg(long = "explain", help_heading = HEADING_PERF_DIAG)]
+    pub explain: bool,
+
+    /// Stream live `BatchEvent` and `BatchSummary` records as NDJSON on stdout (auto-disables TUI bars).
+    #[arg(
+        long = "events",
+        value_enum,
+        value_name = "FORMAT",
+        conflicts_with = "dry_run",
+        help_heading = HEADING_PERF_DIAG
+    )]
+    pub events: Option<EventsFormatArg>,
+
     /// Print full FFmpeg commands and full stderr diagnostics.
     #[arg(long = "debug", help_heading = HEADING_PERF_DIAG)]
     pub debug: bool,
@@ -481,6 +506,7 @@ impl ConvertArgs {
             overwrite,
             update,
             dry_run,
+            ignore_disk_space,
             highpass,
             no_highpass,
             trim_silence,
@@ -496,6 +522,8 @@ impl ConvertArgs {
             keep_cover,
             jobs,
             force_reencode,
+            explain,
+            events,
             debug,
             quiet,
         } = self;
@@ -518,6 +546,7 @@ impl ConvertArgs {
             && !*overwrite
             && !*update
             && !*dry_run
+            && !*ignore_disk_space
             && highpass.is_none()
             && !*no_highpass
             && !*trim_silence
@@ -533,6 +562,8 @@ impl ConvertArgs {
             && !*keep_cover
             && jobs.is_none()
             && !*force_reencode
+            && !*explain
+            && events.is_none()
             && !*debug
             && !*quiet
     }
@@ -1400,6 +1431,104 @@ mod tests {
         assert!(
             Cli::try_parse_from(["ffbach", "info", "--anomalies-only", "--summary"]).is_err(),
             "--anomalies-only and --summary must conflict"
+        );
+    }
+
+    #[test]
+    fn explain_flag_parsing_and_empty_invocation() {
+        let bare = Cli::try_parse_from(["ffbach", "--explain"]).unwrap();
+        assert!(!bare.is_empty_invocation());
+        assert!(bare.convert.explain);
+
+        let implicit = Cli::try_parse_from([
+            "ffbach",
+            "track.wav",
+            "-f",
+            "flac",
+            "--dry-run",
+            "--explain",
+        ])
+        .unwrap();
+        assert!(implicit.command.is_none());
+        assert!(implicit.convert.dry_run);
+        assert!(implicit.convert.explain);
+
+        let explicit =
+            Cli::try_parse_from(["ffbach", "convert", "-p", "asr", "--explain", "-q"]).unwrap();
+        match explicit.command {
+            Some(Commands::Convert(args)) => {
+                assert_eq!(args.preset.as_deref(), Some("asr"));
+                assert!(args.explain);
+                assert!(args.quiet);
+            }
+            other => panic!("expected convert subcommand, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn args_ignore_disk_space_parsing_and_is_empty() {
+        let bare = Cli::try_parse_from(["ffbach", "--ignore-disk-space"]).unwrap();
+        assert!(!bare.is_empty_invocation());
+        assert!(bare.convert.ignore_disk_space);
+
+        let implicit =
+            Cli::try_parse_from(["ffbach", "track.wav", "-f", "flac", "--ignore-disk-space"])
+                .unwrap();
+        assert!(implicit.command.is_none());
+        assert!(implicit.convert.ignore_disk_space);
+
+        let explicit = Cli::try_parse_from([
+            "ffbach",
+            "convert",
+            "track.wav",
+            "--ignore-disk-space",
+            "-n",
+        ])
+        .unwrap();
+        match explicit.command {
+            Some(Commands::Convert(args)) => {
+                assert!(args.ignore_disk_space);
+                assert!(args.dry_run);
+            }
+            other => panic!("expected convert subcommand, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_events_jsonl_and_dry_run_conflict() {
+        let bare = Cli::try_parse_from(["ffbach", "--events", "jsonl"]).unwrap();
+        assert!(!bare.is_empty_invocation());
+        assert_eq!(bare.convert.events, Some(EventsFormatArg::Jsonl));
+
+        let implicit = Cli::try_parse_from([
+            "ffbach",
+            "track.wav",
+            "-f",
+            "flac",
+            "--events=jsonl",
+            "--quiet",
+        ])
+        .unwrap();
+        assert!(implicit.command.is_none());
+        assert_eq!(implicit.convert.events, Some(EventsFormatArg::Jsonl));
+        assert!(implicit.convert.quiet);
+
+        let explicit =
+            Cli::try_parse_from(["ffbach", "convert", "track.wav", "--events", "jsonl"]).unwrap();
+        match explicit.command {
+            Some(Commands::Convert(args)) => {
+                assert_eq!(args.events, Some(EventsFormatArg::Jsonl));
+            }
+            other => panic!("expected convert subcommand, got {other:?}"),
+        }
+
+        assert!(
+            Cli::try_parse_from(["ffbach", "track.wav", "--events", "yaml"]).is_err(),
+            "unsupported --events format must be rejected"
+        );
+        assert!(
+            Cli::try_parse_from(["ffbach", "track.wav", "--events", "jsonl", "--dry-run"]).is_err(),
+            "--events jsonl must conflict with --dry-run"
         );
     }
 
